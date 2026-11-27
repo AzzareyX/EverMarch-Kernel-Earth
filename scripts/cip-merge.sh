@@ -4,16 +4,19 @@
 #                Redmi 12C (earth) TANPA fork source: patch di-cherry-pick
 #                langsung ke branch upstream.
 #
-# Repo upstream adalah mirror Gerrit (has_pull_requests=false). Karena itu
-# "fork" yang dipakai CI HANYA sebagai tempat push branch + PR internal,
-# bukan sebagai source fork permanen.
+# Repo upstream adalah mirror Gerrit (has_pull_requests=false). Jalur utama
+# (default) = kirim perubahan langsung ke refs/for/<branch> di Gerrit, TANPA
+# fork GitHub dan tanpa PR. CI cukup dijalankan di repo kosong biasa.
 #
 # Pemakaian:
-#   scripts/cip-merge.sh [--base lineage-23.2] [--target-cip cip137]
-#                        [--target-st st21] [--dry-run]
+#   GERRIT_ONLY=1 scripts/cip-merge.sh --base lineage-23.2 \
+#       --target-cip cip137 --target-st st21
+#   ARTIFACT_ONLY=1 scripts/cip-merge.sh --base lineage-23.2  # tanpa Gerrit
+#   DRY_RUN=1 scripts/cip-merge.sh                            # hanya simulasi
 #
-# Env penting: TARGET_CIP_VERSION, TARGET_ST_VERSION, FORK_REPO,
-#              PUSH_TO_FORK, CREATE_PR, DRY_RUN, GITHUB_OUTPUT.
+# Env penting: TARGET_CIP_VERSION, TARGET_ST_VERSION, GERRIT_ONLY,
+#              ARTIFACT_ONLY, SUBMIT_TO_GERRIT, DRY_RUN, GITHUB_OUTPUT.
+#              (PUSH_TO_FORK / CREATE_PR hanya untuk mode opsional fork.)
 # =============================================================================
 set -Eeuo pipefail
 IFS=$'\n\t'
@@ -81,10 +84,12 @@ while (($#)); do
 done
 
 DRY_RUN=${DRY_RUN:-0}
-PUSH_TO_FORK=${PUSH_TO_FORK:-1}
-CREATE_PR=${CREATE_PR:-1}
-SUBMIT_TO_GERRIT=${SUBMIT_TO_GERRIT:-0}
+# Jalur utama: Gerrit upstream, TANPA fork GitHub / PR.
+PUSH_TO_FORK=${PUSH_TO_FORK:-0}
+CREATE_PR=${CREATE_PR:-0}
+SUBMIT_TO_GERRIT=${SUBMIT_TO_GERRIT:-1}
 ARTIFACT_ONLY=${ARTIFACT_ONLY:-0}   # tanpa fork & tanpa Gerrit: hasil = bundle patch
+GERRIT_ONLY=${GERRIT_ONLY:-0}       # kirim ke Gerrit saja + ekspor patch sebagai cadangan
 EXPORT_PATCHES=${EXPORT_PATCHES:-0}
 FORK_REPO=${FORK_REPO:-${GITHUB_REPOSITORY:-}}
 FORK_REMOTE=${FORK_REMOTE:-fork}
@@ -105,6 +110,15 @@ if [[ "$ARTIFACT_ONLY" == "1" ]]; then
     EXPORT_PATCHES=1
 fi
 
+# Mode Gerrit-only: satu-satunya jalur resmi ke upstream, patch diekspor
+# sebagai cadangan lokal (bukan di-push ke fork mana pun).
+if [[ "$GERRIT_ONLY" == "1" ]]; then
+    PUSH_TO_FORK=0
+    CREATE_PR=0
+    SUBMIT_TO_GERRIT=1
+    EXPORT_PATCHES=1
+fi
+
 exec > >(tee -a "$LOG_FILE") 2>&1
 
 # Simpan state ringkas untuk workflow / manusia.
@@ -113,6 +127,10 @@ BASE_BRANCH=$BASE_BRANCH
 REF_BRANCH=$REF_BRANCH
 DRY_RUN=$DRY_RUN
 ARTIFACT_ONLY=$ARTIFACT_ONLY
+GERRIT_ONLY=$GERRIT_ONLY
+PUSH_TO_FORK=$PUSH_TO_FORK
+CREATE_PR=$CREATE_PR
+SUBMIT_TO_GERRIT=$SUBMIT_TO_GERRIT
 EOF
 
 log "Menyiapkan workspace: $WORK_DIR"
@@ -502,7 +520,7 @@ CONFLICT_MODE=$CONFLICT_MODE
 EOF
 
 # ---------------------------------------------------------------------------
-# Push ke fork + buat PR (atau branch konflik)
+# Finalisasi branch → Gerrit (jalur utama) → opsional fork/PR
 # ---------------------------------------------------------------------------
 final_branch="$WORK_BRANCH"
 if (( CONFLICT_MODE == 1 )); then
@@ -515,8 +533,28 @@ if [[ "$EXPORT_PATCHES" == "1" ]]; then
     export_patches "$final_branch"
 fi
 
+# Gerrit adalah source-of-truth upstream. Dilakukan SEBELUM return agar
+# berjalan juga saat PUSH_TO_FORK=0 / GERRIT_ONLY=1 (tak terhalang return fork).
+if [[ "$SUBMIT_TO_GERRIT" == "1" ]]; then
+    if (( CONFLICT_MODE == 1 )); then
+        warn "Konflik belum selesai: push Gerrit dilewati. Perbaiki dari $final_branch."
+    else
+        log "Kirim ke Gerrit $GERRIT_HOST:$GERRIT_PORT/$GERRIT_PROJECT (refs/for/$BASE_BRANCH)"
+        if git -c core.sshCommand="ssh -o StrictHostKeyChecking=accept-new" push \
+            "ssh://git@$GERRIT_HOST:$GERRIT_PORT/$GERRIT_PROJECT" \
+            "HEAD:refs/for/$BASE_BRANCH"; then
+            info "OK   change terkirim ke refs/for/$BASE_BRANCH"
+        elif [[ "$GERRIT_ONLY" == "1" ]]; then
+            die "Push Gerrit gagal; mode GERRIT_ONLY tidak punya jalur alternatif"
+        else
+            warn "Push Gerrit gagal; patch/bundle lokal tetap tersedia"
+        fi
+    fi
+fi
+
 if [[ "$DRY_RUN" == "1" || "$PUSH_TO_FORK" != "1" || -z "$FORK_REPO" ]]; then
-    warn "Mode dry-run / artefak saja / tanpa push. Branch lokal: $final_branch"
+    warn "Tanpa push fork. Branch lokal: $final_branch"
+    info "Gerrit: $([[ "$SUBMIT_TO_GERRIT" == "1" ]] && echo 'dikirim / dicek log' || echo 'tidak dipakai')"
     emit_output status "$([[ $CONFLICT_MODE == 1 ]] && echo conflict || echo merged)"
     exit $(( CONFLICT_MODE ))
 fi
@@ -570,13 +608,6 @@ if [[ "$CREATE_PR" == "1" ]] && command -v gh >/dev/null 2>&1; then
         || warn "Gagal membuat PR (mungkin sudah ada). Periksa manual: $FORK_REPO"
 else
     warn "PR tidak dibuat (CREATE_PR=0 atau gh tidak tersedia)."
-fi
-
-# Gerrit: jalur resmi ke upstream (GitHub PR dinonaktifkan).
-if [[ "$SUBMIT_TO_GERRIT" == "1" && "$CONFLICT_MODE" == "0" ]]; then
-    log "Kirim ke Gerrit $GERRIT_HOST:$GERRIT_PORT/$GERRIT_PROJECT"
-    git push "ssh://git@$GERRIT_HOST:$GERRIT_PORT/$GERRIT_PROJECT" \
-        "HEAD:refs/for/$BASE_BRANCH" || warn "Push Gerrit gagal"
 fi
 
 emit_output status "$([[ $CONFLICT_MODE == 1 ]] && echo conflict || echo merged)"
