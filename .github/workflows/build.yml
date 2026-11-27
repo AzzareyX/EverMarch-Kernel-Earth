@@ -46,6 +46,16 @@ on:
         required: false
         default: false
         type: boolean
+      artifact_only:
+        description: 'Tanpa fork & tanpa Gerrit: hasilkan patch/bundle saja'
+        required: false
+        default: false
+        type: boolean
+      publish_patches:
+        description: 'Simpan patch/bundle ke repo kosong ini (mode artefak saja)'
+        required: false
+        default: true
+        type: boolean
   schedule:
     - cron: '23 3 * * 1'   # Senin 03:23 UTC, auto-detect tag terbaru
 
@@ -70,6 +80,8 @@ jobs:
       BUILD_SMOKE: ${{ inputs.build_smoke == false && '0' || '1' }}
       CREATE_PR: ${{ inputs.create_pr == false && '0' || '1' }}
       SUBMIT_TO_GERRIT: ${{ inputs.submit_to_gerrit && '1' || '0' }}
+      ARTIFACT_ONLY: ${{ inputs.artifact_only && '1' || '0' }}
+      PUBLISH_PATCHES: ${{ inputs.publish_patches == false && '0' || '1' }}
       FORK_REPO: ${{ github.repository }}
       GH_TOKEN: ${{ secrets.CIP_BOT_TOKEN || github.token }}
       GITHUB_TOKEN: ${{ secrets.CIP_BOT_TOKEN || github.token }}
@@ -111,32 +123,13 @@ jobs:
         if: ${{ env.BUILD_SMOKE == '1' && steps.merge.outputs.status == 'merged' }}
         run: bash scripts/cip-smoke-build.sh
 
-      - name: Upload laporan
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: cip-merge-report
-          path: |
-            .cip-merge/cip-merge.log
-            .cip-merge/CONFLICTS.txt
-            .cip-merge/PR_BODY.md
-            .cip-merge/cip-merge-state.env
-          if-no-files-found: ignore
-
-      - name: Ringkasan job
-        if: always()
+      - name: Simpan patch/bundle ke repo ini (tanpa fork & tanpa Gerrit)
+        if: ${{ env.ARTIFACT_ONLY == '1' && env.PUBLISH_PATCHES == '1' && steps.merge.outputs.status != 'skipped' }}
         run: |
-          {
-            echo "### CIP merge — earth 4.19"
-            echo
-            echo "- Status: \`${{ steps.merge.outputs.status }}\`"
-            echo "- Versi: \`${{ steps.merge.outputs.target_version }}\`"
-            echo "- Branch: \`${{ steps.merge.outputs.branch }}\`"
-            echo "- Base mirror PR: \`${{ steps.merge.outputs.base }}\`"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Tandai konflik sebagai gagal
-        if: ${{ steps.merge.outputs.status == 'conflict' }}
-        run: |
-          echo "::error::Konflik CIP. Branch + PR konflik sudah dibuat; lihat artefak CONFLICTS.txt"
-          exit 1
+          version="${{ steps.merge.outputs.target_version }}"
+          [[ -n "$version" ]] || exit 0
+          git pull --rebase origin "$GITHUB_REF_NAME" >/dev/null 2>&1 || true
+          dest="bundles/$version"
+          mkdir -p "$dest"
+          cp -f .cip-merge/patches/*.patch "$dest/" 2>/dev/null || true
+          cp -f .cip-merge/cip-update.bundle \
