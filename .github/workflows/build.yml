@@ -1,0 +1,266 @@
+name: Build Kernel earth (Redmi 12C) - BakaSU + SUSFS 4.19
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_branch:
+        description: "Branch source kernel LineageOS"
+        required: true
+        default: "lineage-23.2"
+      defconfig:
+        description: "Nama defconfig di arch/arm64/configs"
+        required: true
+        default: "earth_defconfig"
+      bakasu_ref:
+        description: "Tag/commit BakaSU (kosong = main terbaru)"
+        required: false
+        default: ""
+      skip_susfs:
+        description: "Lewati patch SUSFS (1 = ya)"
+        required: false
+        default: "0"
+      ignore_rejects:
+        description: "Lanjut build walau ada file .rej (1 = ya)"
+        required: false
+        default: "0"
+  push:
+    branches: [main, master]
+    paths:
+      - ".github/workflows/build_kernel.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: earth-kernel-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  KERNEL_URL: https://github.com/LineageOS/android_kernel_xiaomi_earth.git
+  PATCH_URL: https://github.com/JackA1ltman/NonGKI_Kernel_Build_2nd.git
+  PATCH_BRANCH: mainline
+  BAKASU_SETUP_URL: https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh
+  # Clang 14.0.6 yang dipakai LineageOS untuk kernel earth (lihat BoardConfig.mk
+  # TARGET_KERNEL_CLANG_VERSION := r416183b). Kompatibel dengan kernel 4.19.
+  CLANG_URL: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android12-release/clang-r416183b.tar.gz
+  CLANG_ARCHIVE: clang-r416183b.tar.gz
+  AK3_URL: https://github.com/osm0sis/AnyKernel3.git
+  KERNEL_DIR: kernel
+  PATCH_DIR: patches
+  TC_DIR: toolchain/clang
+  OUT_DIR: out
+  AK3_DIR: AnyKernel3
+  ARTIFACT_DIR: artifacts
+
+jobs:
+  build:
+    name: Build earth arm64 (BakaSU + SUSFS)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+
+    steps:
+      - name: Checkout repo (cukup file workflow ini)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Resolve parameter
+        run: |
+          echo "KERNEL_BRANCH=${{ inputs.kernel_branch || 'lineage-23.2' }}" >> "$GITHUB_ENV"
+          echo "DEFCONFIG=${{ inputs.defconfig || 'earth_defconfig' }}" >> "$GITHUB_ENV"
+          echo "BAKASU_REF=${{ inputs.bakasu_ref || '' }}" >> "$GITHUB_ENV"
+          echo "SKIP_SUSFS=${{ inputs.skip_susfs || '0' }}" >> "$GITHUB_ENV"
+          echo "IGNORE_REJECTS=${{ inputs.ignore_rejects || '0' }}" >> "$GITHUB_ENV"
+
+      - name: Install dependency build
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex build-essential ca-certificates curl git-core \
+            gcc-aarch64-linux-gnu libelf-dev libssl-dev libncurses-dev \
+            xz-utils zip unzip python3 rsync zlib1g-dev
+          sudo rm -rf /var/lib/apt/lists/*
+
+      - name: Cache arsip toolchain Clang
+        id: cache-clang
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CLANG_ARCHIVE }}
+          key: aosp-clang-r416183b-v1
+
+      - name: Download Clang r416183b (jika belum ter-cache)
+        if: steps.cache-clang.outputs.cache-hit != 'true'
+        run: |
+          curl -L --fail --retry 3 --retry-delay 5 -o "$CLANG_ARCHIVE" "$CLANG_URL"
+
+      - name: Extract Clang & siapkan PATH
+        run: |
+          mkdir -p "$TC_DIR"
+          tar -xf "$CLANG_ARCHIVE" -C "$TC_DIR" --strip-components=1
+          echo "$GITHUB_WORKSPACE/$TC_DIR/bin" >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=$GITHUB_WORKSPACE/$TC_DIR/lib64" >> "$GITHUB_ENV"
+          "$TC_DIR/bin/clang" --version | head -n 1
+
+      - name: Clone kernel (shallow, tanpa fork)
+        run: |
+          git clone --depth=1 --single-branch -b "$KERNEL_BRANCH" \
+            "$KERNEL_URL" "$KERNEL_DIR"
+          KVER=$(awk '/^VERSION =/{v=$3}/^PATCHLEVEL =/{p=$3}/^SUBLEVEL =/{s=$3}END{print v"."p"."s}' "$KERNEL_DIR/Makefile")
+          echo "Kernel version terdeteksi: $KVER"
+          test -f "$KERNEL_DIR/arch/arm64/configs/$DEFCONFIG"
+
+      - name: Clone repository patch (shallow)
+        if: env.SKIP_SUSFS != '1'
+        run: |
+          git clone --depth=1 --single-branch -b "$PATCH_BRANCH" \
+            "$PATCH_URL" "$PATCH_DIR"
+          test -f "$PATCH_DIR/Patches/Patch/susfs_patch_to_4.19.patch"
+          test -f "$PATCH_DIR/Patches/susfs_inline_hook_patches.sh"
+
+      - name: Integrasi BakaSU (setup.sh resmi)
+        working-directory: kernel
+        run: |
+          curl -LSs "$BAKASU_SETUP_URL" -o bakasu_setup.sh
+          if [ -n "$BAKASU_REF" ]; then
+            sh bakasu_setup.sh "$BAKASU_REF"
+          else
+            sh bakasu_setup.sh
+          fi
+          test -L drivers/kernelsu
+          grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig
+          grep -q 'obj-$(CONFIG_KSU)' drivers/Makefile
+          echo "BakaSU commit: $(git -C KernelSU rev-parse --short HEAD)"
+
+      - name: Patch SUSFS 4.19 + inline hook
+        if: env.SKIP_SUSFS != '1'
+        working-directory: kernel
+        run: |
+          cp "../$PATCH_DIR/Patches/Patch/susfs_patch_to_4.19.patch" .
+          # --forward membuat patch idempoten; fuzz menoleransi sedikit beda konteks.
+          patch -p1 --forward --fuzz=3 < susfs_patch_to_4.19.patch || true
+          # Inline hook resmi (disarankan untuk 4.19, bukan syscall-hook GKI2).
+          bash "../$PATCH_DIR/Patches/susfs_inline_hook_patches.sh"
+          REJ_COUNT=$(find . -type f -name '*.rej' | wc -l)
+          echo "Jumlah file .rej: $REJ_COUNT"
+          if [ "$REJ_COUNT" -gt 0 ]; then
+            find . -type f -name '*.rej' -print -exec sed -n '1,60p' {} \;
+            if [ "$IGNORE_REJECTS" != '1' ]; then
+              echo "::error::Patch SUSFS menghasilkan $REJ_COUNT file .rej. Lihat log & artifact rejects."
+              exit 1
+            fi
+          fi
+
+      - name: Tambah opsi KSU/SUSFS ke defconfig
+        working-directory: kernel
+        run: |
+          CFG="arch/arm64/configs/$DEFCONFIG"
+          test -f "$CFG"
+          {
+            printf '\n# --- BakaSU + SUSFS (generated by GitHub Actions) ---\n'
+            printf 'CONFIG_KSU=y\n'
+            if [ "$SKIP_SUSFS" != '1' ]; then
+              printf 'CONFIG_KSU_SUSFS=y\n'
+              printf 'CONFIG_KSU_SUSFS_SUS_PATH=y\n'
+              printf 'CONFIG_KSU_SUSFS_SUS_MOUNT=y\n'
+              printf 'CONFIG_KSU_SUSFS_SUS_KSTAT=y\n'
+              printf 'CONFIG_KSU_SUSFS_SPOOF_UNAME=y\n'
+              printf 'CONFIG_KSU_SUSFS_ENABLE_LOG=y\n'
+              printf 'CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y\n'
+              printf 'CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y\n'
+              printf 'CONFIG_KSU_SUSFS_OPEN_REDIRECT=y\n'
+              printf 'CONFIG_KSU_SUSFS_SUS_MAP=y\n'
+              printf 'CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y\n'
+            fi
+          } >> "$CFG"
+          tail -n 15 "$CFG"
+
+      - name: Build kernel (Clang / LLVM)
+        run: |
+          set -o pipefail
+          mkdir -p "$OUT_DIR"
+          ARGS=(
+            -C "$GITHUB_WORKSPACE/$KERNEL_DIR"
+            O="$GITHUB_WORKSPACE/$OUT_DIR"
+            ARCH=arm64
+            CROSS_COMPILE=aarch64-linux-gnu-
+            LLVM=1
+            LLVM_IAS=1
+          )
+          make "${ARGS[@]}" "$DEFCONFIG"
+          make "${ARGS[@]}" olddefconfig
+          make "${ARGS[@]}" -j"$(nproc)" Image.gz-dtb 2>&1 | tee build.log
+          test -s "$OUT_DIR/arch/arm64/boot/Image.gz-dtb"
+
+      - name: Pack AnyKernel3 + kumpulkan artifact
+        run: |
+          mkdir -p "$ARTIFACT_DIR/rejects"
+          git clone --depth=1 "$AK3_URL" "$AK3_DIR"
+          cp "$OUT_DIR/arch/arm64/boot/Image.gz-dtb" "$AK3_DIR/Image.gz-dtb"
+          cat > "$AK3_DIR/anykernel.sh" <<'AK3SCRIPT'
+          ### AnyKernel3 for earth / Redmi 12C (BakaSU + SUSFS)
+          properties() { '
+          kernel.string=BakaSU-SUSFS earth by GitHub Actions
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=earth
+          device.name2=
+          device.name3=
+          device.name4=
+          device.name5=
+          supported.versions=16
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; }
+
+          BLOCK=auto;
+          IS_SLOT_DEVICE=1;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+
+          dump_boot;
+          write_boot;
+          AK3SCRIPT
+          (cd "$AK3_DIR" && zip -r9 "$GITHUB_WORKSPACE/$ARTIFACT_DIR/AnyKernel3-earth-BakaSU-SUSFS.zip" . -x ".git/*" "README.md" "*placeholder*")
+          cp "$OUT_DIR/.config" "$ARTIFACT_DIR/final.config"
+          cp "$OUT_DIR/arch/arm64/boot/Image.gz-dtb" "$ARTIFACT_DIR/Image.gz-dtb"
+          cp build.log "$ARTIFACT_DIR/build.log"
+          if [ -d "$KERNEL_DIR" ]; then
+            (cd "$KERNEL_DIR" && find . -type f -name '*.rej' -exec cp --parents {} "$GITHUB_WORKSPACE/$ARTIFACT_DIR/rejects/" \;)
+          fi
+          ls -lh "$ARTIFACT_DIR"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: earth-bakasu-susfs-${{ github.run_number }}
+          path: ${{ env.ARTIFACT_DIR }}/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Ringkasan build
+        run: |
+          {
+            echo "### Build kernel earth (Redmi 12C)"
+            echo "- Branch: \`$KERNEL_BRANCH\`"
+            echo "- Defconfig: \`$DEFCONFIG\`"
+            echo "- BakaSU: \`${BAKASU_REF:-main}\`"
+            echo "- SUSFS: $([ "$SKIP_SUSFS" = '1' ] && echo 'dinonaktifkan' || echo 'v2.4.0 + inline hook (backport 4.19)')"
+            echo "- Toolchain: AOSP Clang r416183b + LLVM_IAS"
+            echo "- Artifact: AnyKernel3 zip, Image.gz-dtb, final.config, build.log"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload log saat gagal
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-failure-earth-${{ github.run_number }}
+          path: |
+            build.log
+            kernel/**/*.rej
+          if-no-files-found: warn
+          retention-days: 14
