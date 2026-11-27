@@ -1,292 +1,142 @@
-# Build kernel Redmi 12C / Poco C55 (earth) untuk LineageOS 24.0
-#
-# Fakta yang sudah diverifikasi dari source:
-#   - Repo resmi: https://github.com/LineageOS/android_kernel_xiaomi_earth
-#   - Branch default / target: lineage-24.0 (Android 17)
-#   - Kernel: Linux 4.19.325
-#   - Defconfig: arch/arm64/configs/earth_defconfig
-#     (CONFIG_ARCH_MTK_PROJECT="earth", CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE=y,
-#      CONFIG_BUILD_ARM64_DTB_OVERLAY_IMAGE=y, CONFIG_LTO_CLANG=y, CONFIG_CFI_CLANG=y)
-#   - Toolchain sesuai BoardConfig.mk: clang-r416183b + GCC AOSP 4.9
-#   - Hasil: Image.gz-dtb (sudah berisi mt6768.dtb + earth.dtbo)
-#
-# Cara pakai: taruh file ini di .github/workflows/build_kernel.yml pada repo
-# kosong milik Anda, commit, lalu jalankan lewat tab Actions -> "Run workflow".
+name: kernel-cip-merge (earth 4.19)
 
-name: Build Kernel - Redmi 12C (earth) / LineageOS 24.0
+# Workflow ini dipasang di FORK GitHub pengguna, bukan di LineageOS upstream.
+# Alasan: LineageOS/android_kernel_xiaomi_earth adalah mirror Gerrit dengan
+# has_pull_requests=false. Fork dipakai HANYA sebagai wadah branch + PR internal.
+# Source-of-truth patch tetap diambil langsung dari CIP GitLab & upstream LOS.
 
 on:
   workflow_dispatch:
     inputs:
-      kernel_branch:
-        description: 'Branch kernel LineageOS'
-        type: choice
+      base_branch:
+        description: 'Branch target yang di-upgrade'
         required: true
-        default: lineage-24.0
-        options:
-          - lineage-24.0
-          - lineage-23.2
-          - lineage-23.0
-          - lineage-22.2
-          - lineage-21
-      defconfig:
-        description: 'Defconfig (auto = cari otomatis untuk earth)'
+        default: 'lineage-23.2'
         type: string
+      target_cip:
+        description: 'CIP target, mis. cip137 (kosong = tag terbaru dari GitLab)'
         required: false
-        default: auto
-      anykernel_repo:
-        description: 'Template AnyKernel3 untuk earth'
         type: string
-        required: true
-        default: https://github.com/user25-dev/AnyKernel3.git
-      anykernel_branch:
-        description: 'Branch template AnyKernel3'
-        type: string
-        required: true
-        default: main
-      zip_name:
-        description: 'Nama file zip flashable'
-        type: string
-        required: true
-        default: Kernel-Earth-LineageOS24.zip
-      jobs:
-        description: 'Jumlah job make paralel (kosong = nproc)'
-        type: string
+      target_st:
+        description: 'ST target, mis. st21 (kosong = tag terbaru dari GitLab)'
         required: false
-        default: ''
-      use_ccache:
-        description: 'Gunakan ccache + cache antar run'
+        type: string
+      reference_branch:
+        description: 'Branch referensi fix Wi-Fi/hotspot'
+        required: true
+        default: 'lineage-24.0'
+        type: string
+      dry_run:
+        description: 'Dry run (tidak push / buat PR)'
+        required: false
+        default: false
         type: boolean
+      build_smoke:
+        description: 'Jalankan smoke build setelah merge bersih'
         required: false
         default: true
+        type: boolean
+      create_pr:
+        description: 'Buat PR otomatis di fork'
+        required: false
+        default: true
+        type: boolean
+      submit_to_gerrit:
+        description: 'Kirim juga ke Gerrit upstream (butuh secret GERRIT_SSH_KEY)'
+        required: false
+        default: false
+        type: boolean
+  schedule:
+    - cron: '23 3 * * 1'   # Senin 03:23 UTC, auto-detect tag terbaru
+
+concurrency:
+  group: cip-merge-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
-  contents: read
+  contents: write
+  pull-requests: write
 
 jobs:
-  build:
+  merge:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
-
+    timeout-minutes: 240
     env:
-      DEVICE: earth
-      ARCH: arm64
-      SUBARCH: arm64
-      LLVM: '1'
-      LLVM_IAS: '1'
-      CC: clang
-      LD: ld.lld
-      AR: llvm-ar
-      NM: llvm-nm
-      OBJCOPY: llvm-objcopy
-      OBJDUMP: llvm-objdump
-      READELF: llvm-readelf
-      STRIP: llvm-strip
-      # Kernel 4.19 tidak membaca CLANG_TRIPLE, tapi diset sesuai permintaan
-      # dan tidak berbahaya. Target triple diambil dari CROSS_COMPILE oleh kbuild.
-      CLANG_TRIPLE: aarch64-linux-gnu-
-      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      BASE_BRANCH: ${{ inputs.base_branch || 'lineage-23.2' }}
+      REF_BRANCH: ${{ inputs.reference_branch || 'lineage-24.0' }}
+      TARGET_CIP_VERSION: ${{ inputs.target_cip }}
+      TARGET_ST_VERSION: ${{ inputs.target_st }}
+      DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
+      BUILD_SMOKE: ${{ inputs.build_smoke == false && '0' || '1' }}
+      CREATE_PR: ${{ inputs.create_pr == false && '0' || '1' }}
+      SUBMIT_TO_GERRIT: ${{ inputs.submit_to_gerrit && '1' || '0' }}
+      FORK_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ secrets.CIP_BOT_TOKEN || github.token }}
+      GITHUB_TOKEN: ${{ secrets.CIP_BOT_TOKEN || github.token }}
+      GERRIT_SSH_KEY: ${{ secrets.GERRIT_SSH_KEY }}
 
     steps:
-      - name: Checkout repository (boleh kosong)
+      - name: Checkout fork (skrip + workflow)
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
+          token: ${{ secrets.CIP_BOT_TOKEN || github.token }}
 
-      - name: 1. Install dependency kompilasi kernel Android
+      - name: Install dependencies
         run: |
-          set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends \
-            bc bison flex build-essential libssl-dev libncurses-dev \
-            libelf-dev libyaml-dev zip unzip curl wget git ccache \
-            xz-utils file python3 rsync device-tree-compiler ca-certificates
-          echo "Runner  : $(. /etc/os-release && echo "$PRETTY_NAME")"
-          echo "Make    : $(make --version | head -n1)"
-          echo "CC host : $(gcc --version | head -n1)"
+          sudo apt-get install -y -qq jq curl gcc-aarch64-linux-gnu
 
-      - name: Cache ccache
-        if: ${{ inputs.use_ccache }}
-        uses: actions/cache@v4
-        with:
-          path: .ccache
-          key: ccache-earth-${{ inputs.kernel_branch }}-${{ github.run_id }}
-          restore-keys: |
-            ccache-earth-${{ inputs.kernel_branch }}-
-
-      - name: 2. Unduh prebuilt toolchain (AOSP Clang + GCC cross-compiler)
-        env:
-          CLANG_REPO: https://github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r416183b.git
-          CLANG_BRANCH: lineage-20.0
-          GCC64_REPO: https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9.git
-          GCC64_BRANCH: lineage-19.1
-          GCC32_REPO: https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_arm_arm-linux-androideabi-4.9.git
-          GCC32_BRANCH: lineage-19.1
+      - name: Setup Gerrit SSH key (opsional)
+        if: ${{ inputs.submit_to_gerrit == true }}
         run: |
-          set -euo pipefail
-          mkdir -p toolchain
-          git clone --depth=1 --branch "$CLANG_BRANCH" "$CLANG_REPO" toolchain/clang
-          git clone --depth=1 --branch "$GCC64_BRANCH" "$GCC64_REPO" toolchain/gcc64
-          git clone --depth=1 --branch "$GCC32_BRANCH" "$GCC32_REPO" toolchain/gcc32
-
-          test -x toolchain/clang/bin/clang
-          test -x toolchain/clang/bin/ld.lld
-          test -x toolchain/gcc64/bin/aarch64-linux-android-gcc
-          test -x toolchain/gcc32/bin/arm-linux-androideabi-gcc
-
-          echo "Compiler: $(toolchain/clang/bin/clang --version | head -n1)"
-          echo "Cross64 : $(toolchain/gcc64/bin/aarch64-linux-android-gcc --version | head -n1)"
-          echo "Cross32 : $(toolchain/gcc32/bin/arm-linux-androideabi-gcc --version | head -n1)"
-
-      - name: 3. Atur environment compiler (ARCH / CROSS_COMPILE / CLANG_TRIPLE)
-        env:
-          USE_CCACHE: ${{ inputs.use_ccache }}
-        run: |
-          set -euo pipefail
-          CLANG_BIN="$GITHUB_WORKSPACE/toolchain/clang/bin"
-          GCC64_BIN="$GITHUB_WORKSPACE/toolchain/gcc64/bin"
-          GCC32_BIN="$GITHUB_WORKSPACE/toolchain/gcc32/bin"
-
-          echo "CROSS_COMPILE=$GCC64_BIN/aarch64-linux-android-" >> "$GITHUB_ENV"
-          echo "CROSS_COMPILE_ARM32=$GCC32_BIN/arm-linux-androideabi-" >> "$GITHUB_ENV"
-          echo "GCC_TOOLCHAIN_DIR=$GCC64_BIN" >> "$GITHUB_ENV"
-
-          # ccache dipasang lewat wrapper "clang" agar LLVM=1 tetap memakai
-          # variabel CC/LD bawaan kbuild (CC_VERSION_TEXT tetap terdeteksi).
-          if [ "$USE_CCACHE" = "true" ]; then
-            mkdir -p "$GITHUB_WORKSPACE/toolchain/wrapper" "$CCACHE_DIR"
-            cat > "$GITHUB_WORKSPACE/toolchain/wrapper/clang" <<EOF
-          #!/bin/sh
-          exec ccache "$CLANG_BIN/clang" "\$@"
-          EOF
-            cat > "$GITHUB_WORKSPACE/toolchain/wrapper/clang++" <<EOF
-          #!/bin/sh
-          exec ccache "$CLANG_BIN/clang++" "\$@"
-          EOF
-            chmod +x "$GITHUB_WORKSPACE/toolchain/wrapper/clang" \
-                     "$GITHUB_WORKSPACE/toolchain/wrapper/clang++"
-            echo "$GITHUB_WORKSPACE/toolchain/wrapper" >> "$GITHUB_PATH"
+          install -m 700 -d "$HOME/.ssh"
+          if [[ -n "${GERRIT_SSH_KEY:-}" ]]; then
+            printf '%s\n' "$GERRIT_SSH_KEY" > "$HOME/.ssh/id_ed25519"
+            chmod 600 "$HOME/.ssh/id_ed25519"
+            ssh-keyscan -p 29418 review.lineageos.org >> "$HOME/.ssh/known_hosts"
+          else
+            echo "::warning::GERRIT_SSH_KEY kosong; push Gerrit akan dilewati"
           fi
 
-          echo "$CLANG_BIN" >> "$GITHUB_PATH"
-          echo "$GCC64_BIN" >> "$GITHUB_PATH"
-          echo "$GCC32_BIN" >> "$GITHUB_PATH"
-
-          echo "ARCH=$ARCH / SUBARCH=$SUBARCH / LLVM=$LLVM / LLVM_IAS=$LLVM_IAS"
-          echo "CC=$(command -v clang)"
-          echo "LD=$(command -v ld.lld)"
-
-      - name: 4. Clone source kernel resmi LineageOS (--depth=1)
-        env:
-          BRANCH: ${{ inputs.kernel_branch }}
+      - name: Fetch + cherry-pick CIP, auto-resolve, push, PR
+        id: merge
+        # Konflik bukan error CI: branch konflik + PR tetap dibuat.
+        continue-on-error: true
         run: |
-          set -euo pipefail
-          git clone --depth=1 --branch "$BRANCH" \
-            https://github.com/LineageOS/android_kernel_xiaomi_earth.git kernel
-          cd kernel
-          echo "Branch : $(git rev-parse --abbrev-ref HEAD)"
-          echo "Commit : $(git rev-parse HEAD)"
-          echo "Version: $(head -n 3 Makefile | tr '\n' ' ')"
+          chmod +x scripts/*.sh
+          bash scripts/cip-merge.sh
 
-      - name: 5. Cari defconfig earth & kompilasi penuh
-        env:
-          DEFCONFIG_INPUT: ${{ inputs.defconfig }}
-          JOBS_INPUT: ${{ inputs.jobs }}
-        run: |
-          set -euo pipefail
-          cd kernel
+      - name: Smoke build (config + prepare + object inti)
+        if: ${{ env.BUILD_SMOKE == '1' && steps.merge.outputs.status == 'merged' }}
+        run: bash scripts/cip-smoke-build.sh
 
-          DEFCONFIG="$DEFCONFIG_INPUT"
-          if [ -z "$DEFCONFIG" ] || [ "$DEFCONFIG" = "auto" ]; then
-            # Cari defconfig yang menyebut nama device earth ...
-            DEFCONFIG="$(find arch/arm64/configs -maxdepth 1 -type f \
-              -name '*earth*defconfig' -printf '%f\n' | sort | head -n1)"
-            # ... kalau tidak ada, cari dari isi defconfig-nya.
-            if [ -z "$DEFCONFIG" ]; then
-              MATCH="$(grep -rl 'CONFIG_ARCH_MTK_PROJECT="earth"' \
-                arch/arm64/configs | head -n1 || true)"
-              [ -n "$MATCH" ] && DEFCONFIG="$(basename "$MATCH")"
-            fi
-          fi
-
-          if [ -z "$DEFCONFIG" ] || [ ! -f "arch/arm64/configs/$DEFCONFIG" ]; then
-            echo "::error::Defconfig untuk earth tidak ditemukan di arch/arm64/configs/"
-            exit 1
-          fi
-          echo "DEFCONFIG=$DEFCONFIG" >> "$GITHUB_ENV"
-          echo "Defconfig terpilih: $DEFCONFIG"
-
-          JOBS="$JOBS_INPUT"
-          [ -n "$JOBS" ] || JOBS="$(nproc)"
-          echo "Parallel jobs: $JOBS"
-
-          make O=out ARCH=arm64 "$DEFCONFIG"
-          make -j"$JOBS" O=out ARCH=arm64 Image.gz-dtb
-
-      - name: 6. Verifikasi hasil kompilasi
-        run: |
-          set -euo pipefail
-          IMAGE="kernel/out/arch/arm64/boot/Image.gz-dtb"
-          if [ ! -f "$IMAGE" ]; then
-            echo "::error::Image.gz-dtb tidak ditemukan setelah kompilasi"
-            exit 1
-          fi
-          echo "--- Kernel image ---"
-          ls -lh "$IMAGE"
-          file "$IMAGE"
-          echo "--- DTB / DTBO yang dihasilkan ---"
-          find kernel/out/arch/arm64/boot/dts -type f \
-            \( -name '*.dtb' -o -name '*.dtbo' \) -printf '%p (%k KB)\n' | head -n 40
-
-      - name: 7. Siapkan AnyKernel3 dan buat zip flashable
-        env:
-          AK_REPO: ${{ inputs.anykernel_repo }}
-          AK_BRANCH: ${{ inputs.anykernel_branch }}
-          ZIP_NAME: ${{ inputs.zip_name }}
-          BRANCH: ${{ inputs.kernel_branch }}
-        run: |
-          set -euo pipefail
-          git clone --depth=1 --branch "$AK_BRANCH" "$AK_REPO" AnyKernel3
-
-          # Image.gz-dtb sudah menyisipkan mediatek/mt6768.dtb + mediatek/earth.dtbo,
-          # jadi inilah kernel yang harus ditaruh di root AnyKernel3.
-          cp kernel/out/arch/arm64/boot/Image.gz-dtb AnyKernel3/
-
-          # Salinan .dtb/.dtbo disimpan di subfolder untuk referensi/backup.
-          # Jangan ditaruh di root AnyKernel3 (nanti DTB ter-append dua kali).
-          mkdir -p AnyKernel3/kernel_dtb
-          find kernel/out/arch/arm64/boot/dts -type f \
-            \( -name '*.dtb' -o -name '*.dtbo' \) \
-            -exec cp -v {} AnyKernel3/kernel_dtb/ \;
-
-          sed -i "s|^kernel\.string=.*|kernel.string=Kernel earth LineageOS 24.0 ($BRANCH)|" \
-            AnyKernel3/anykernel.sh || true
-          grep -q 'device.name1=earth' AnyKernel3/anykernel.sh \
-            || echo "::warning::Template AnyKernel3 tidak memiliki device.name1=earth"
-
-          cd AnyKernel3
-          zip -r9 "$GITHUB_WORKSPACE/$ZIP_NAME" . -x '*.git*' '*DS_Store*'
-          unzip -t "$GITHUB_WORKSPACE/$ZIP_NAME" | tail -n 2
-          ls -lh "$GITHUB_WORKSPACE/$ZIP_NAME"
-
-      - name: 8. Upload zip flashable sebagai artifact
+      - name: Upload laporan
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Kernel-Earth-LineageOS24
-          path: ${{ inputs.zip_name }}
-          if-no-files-found: error
-          retention-days: 30
+          name: cip-merge-report
+          path: |
+            .cip-merge/cip-merge.log
+            .cip-merge/CONFLICTS.txt
+            .cip-merge/PR_BODY.md
+            .cip-merge/cip-merge-state.env
+          if-no-files-found: ignore
 
-      - name: Ringkasan build
+      - name: Ringkasan job
+        if: always()
         run: |
           {
-            echo "### Kernel earth berhasil dibangun ✅"
-            echo ""
-            echo "- Branch     : \`${{ inputs.kernel_branch }}\`"
-            echo "- Defconfig  : \`${{ env.DEFCONFIG }}\`"
-            echo "- Commit     : \`$(git -C kernel rev-parse --short HEAD)\`"
-            echo "- Compiler   : \`$(toolchain/clang/bin/clang --version | head -n1)\`"
-            echo "- Kernel zip : \`${{ inputs.zip_name }}\`"
-            echo ""
-            echo "Flash melalui TWRP / OrangeFox / Lineage Recovery (slot A/B aktif)."
+            echo "### CIP merge — earth 4.19"
+            echo
+            echo "- Status: \`${{ steps.merge.outputs.status }}\`"
+            echo "- Versi: \`${{ steps.merge.outputs.target_version }}\`"
+            echo "- Branch: \`${{ steps.merge.outputs.branch }}\`"
+            echo "- Base mirror PR: \`${{ steps.merge.outputs.base }}\`"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Tandai konflik sebagai gagal
+        if: ${{ steps.merge.outputs.status == 'conflict' }}
+        run: |
+          echo "::error::Konflik CIP. Branch + PR konflik sudah dibuat; lihat artefak CONFLICTS.txt"
+          exit 1
