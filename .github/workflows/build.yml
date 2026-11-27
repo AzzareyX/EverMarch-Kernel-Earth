@@ -1,9 +1,10 @@
 name: kernel-cip-merge (earth 4.19)
 
-# Workflow ini dipasang di FORK GitHub pengguna, bukan di LineageOS upstream.
-# Alasan: LineageOS/android_kernel_xiaomi_earth adalah mirror Gerrit dengan
-# has_pull_requests=false. Fork dipakai HANYA sebagai wadah branch + PR internal.
-# Source-of-truth patch tetap diambil langsung dari CIP GitLab & upstream LOS.
+# Workflow ini dipasang di REPO KOSONG biasa (bukan fork kernel), karena
+# LineageOS/android_kernel_xiaomi_earth adalah mirror Gerrit dengan
+# has_pull_requests=false. Jalur utama: kirim langsung ke refs/for/<branch>
+# di review.lineageos.org. Fork/PR GitHub hanya mode opsional (default mati).
+# Patch source tetap diambil langsung dari CIP GitLab & upstream LOS.
 
 on:
   workflow_dispatch:
@@ -27,7 +28,7 @@ on:
         default: 'lineage-24.0'
         type: string
       dry_run:
-        description: 'Dry run (tidak push / buat PR)'
+        description: 'Dry run (tidak push Gerrit / fork / PR)'
         required: false
         default: false
         type: boolean
@@ -36,13 +37,23 @@ on:
         required: false
         default: true
         type: boolean
-      create_pr:
-        description: 'Buat PR otomatis di fork'
+      gerrit_only:
+        description: 'Mode utama: Gerrit saja, tanpa fork/PR (butuh GERRIT_SSH_KEY)'
         required: false
         default: true
         type: boolean
       submit_to_gerrit:
-        description: 'Kirim juga ke Gerrit upstream (butuh secret GERRIT_SSH_KEY)'
+        description: 'Kirim ke Gerrit (aktif juga saat gerrit_only)'
+        required: false
+        default: true
+        type: boolean
+      push_to_fork:
+        description: 'Opsional: push branch ke repo ini/fork (mode lama)'
+        required: false
+        default: false
+        type: boolean
+      create_pr:
+        description: 'Opsional: buat PR di fork (hanya jika push_to_fork)'
         required: false
         default: false
         type: boolean
@@ -77,9 +88,11 @@ jobs:
       TARGET_CIP_VERSION: ${{ inputs.target_cip }}
       TARGET_ST_VERSION: ${{ inputs.target_st }}
       DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
-      BUILD_SMOKE: ${{ inputs.build_smoke == false && '0' || '1' }}
-      CREATE_PR: ${{ inputs.create_pr == false && '0' || '1' }}
-      SUBMIT_TO_GERRIT: ${{ inputs.submit_to_gerrit && '1' || '0' }}
+      BUILD_SMOKE: ${{ github.event_name != 'schedule' && inputs.build_smoke == false && '0' || '1' }}
+      GERRIT_ONLY: ${{ (github.event_name == 'schedule' || inputs.gerrit_only) && '1' || '0' }}
+      PUSH_TO_FORK: ${{ inputs.push_to_fork && '1' || '0' }}
+      CREATE_PR: ${{ inputs.create_pr && '1' || '0' }}
+      SUBMIT_TO_GERRIT: ${{ (github.event_name == 'schedule' || inputs.gerrit_only || inputs.submit_to_gerrit) && '1' || '0' }}
       ARTIFACT_ONLY: ${{ inputs.artifact_only && '1' || '0' }}
       PUBLISH_PATCHES: ${{ inputs.publish_patches == false && '0' || '1' }}
       FORK_REPO: ${{ github.repository }}
@@ -88,7 +101,7 @@ jobs:
       GERRIT_SSH_KEY: ${{ secrets.GERRIT_SSH_KEY }}
 
     steps:
-      - name: Checkout fork (skrip + workflow)
+      - name: Checkout repo CI (bukan fork kernel)
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
@@ -99,8 +112,8 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq jq curl gcc-aarch64-linux-gnu
 
-      - name: Setup Gerrit SSH key (opsional)
-        if: ${{ inputs.submit_to_gerrit == true }}
+      - name: Setup Gerrit SSH key
+        if: ${{ env.SUBMIT_TO_GERRIT == '1' }}
         run: |
           install -m 700 -d "$HOME/.ssh"
           if [[ -n "${GERRIT_SSH_KEY:-}" ]]; then
@@ -108,12 +121,12 @@ jobs:
             chmod 600 "$HOME/.ssh/id_ed25519"
             ssh-keyscan -p 29418 review.lineageos.org >> "$HOME/.ssh/known_hosts"
           else
-            echo "::warning::GERRIT_SSH_KEY kosong; push Gerrit akan dilewati"
+            echo "::warning::GERRIT_SSH_KEY kosong; push Gerrit akan gagal (fallback: patch/bundle tetap di-upload)"
           fi
 
-      - name: Fetch + cherry-pick CIP, auto-resolve, push, PR
+      - name: Fetch + cherry-pick CIP, auto-resolve, kirim Gerrit
         id: merge
-        # Konflik bukan error CI: branch konflik + PR tetap dibuat.
+        # Konflik/kegagalan push ditandai oleh step khusus di bawah.
         continue-on-error: true
         run: |
           chmod +x scripts/*.sh
@@ -133,3 +146,59 @@ jobs:
           mkdir -p "$dest"
           cp -f .cip-merge/patches/*.patch "$dest/" 2>/dev/null || true
           cp -f .cip-merge/cip-update.bundle \
+                .cip-merge/VERSION.txt \
+                .cip-merge/diffstat.txt \
+                .cip-merge/CONFLICTS.txt \
+                .cip-merge/cip-merge-state.env \
+                "$dest/" 2>/dev/null || true
+          git config user.name "CIP Artifact Bot"
+          git config user.email "cip-bot@users.noreply.github.com"
+          git add "$dest"
+          if git diff --cached --quiet; then
+            echo "Tidak ada perubahan bundle untuk $version"
+          else
+            git commit -m "cip: bundle $version"
+            git push origin HEAD
+          fi
+
+      - name: Upload laporan
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cip-merge-report
+          path: |
+            .cip-merge/cip-merge.log
+            .cip-merge/CONFLICTS.txt
+            .cip-merge/PR_BODY.md
+            .cip-merge/cip-merge-state.env
+            .cip-merge/VERSION.txt
+            .cip-merge/diffstat.txt
+            .cip-merge/cip-update.bundle
+            .cip-merge/patches/*
+          if-no-files-found: ignore
+
+      - name: Ringkasan job
+        if: always()
+        run: |
+          {
+            echo "### CIP merge — earth 4.19"
+            echo
+            echo "- Status: \`${{ steps.merge.outputs.status }}\`"
+            echo "- Versi: \`${{ steps.merge.outputs.target_version }}\`"
+            echo "- Branch: \`${{ steps.merge.outputs.branch }}\`"
+            echo "- Base mirror PR (mode fork): \`${{ steps.merge.outputs.base }}\`"
+            echo "- Gerrit: \`${{ env.SUBMIT_TO_GERRIT == '1' && 'refs/for/' || 'tidak dipakai' }}\`${{ env.SUBMIT_TO_GERRIT == '1' && env.BASE_BRANCH || '' }}"
+            echo "- Mode: \`${{ env.GERRIT_ONLY == '1' && 'gerrit-only (tanpa fork)' || (env.ARTIFACT_ONLY == '1' && 'artifact-only' || 'fork/PR') }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Tandai konflik sebagai gagal
+        if: ${{ steps.merge.outputs.status == 'conflict' }}
+        run: |
+          echo "::error::Konflik CIP. Push Gerrit dilewati. Perbaiki dari branch \`${{ steps.merge.outputs.branch }}\`, lalu push ulang. Lihat CONFLICTS.txt"
+          exit 1
+
+      - name: Tandai kegagalan pengiriman Gerrit
+        if: ${{ steps.merge.outcome == 'failure' && steps.merge.outputs.status != 'conflict' }}
+        run: |
+          echo "::error::Merge/push Gerrit gagal. Lihat artefak cip-merge.log"
+          exit 1
