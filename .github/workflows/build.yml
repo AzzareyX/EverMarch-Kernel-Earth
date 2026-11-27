@@ -131,7 +131,7 @@ jobs:
           grep -q 'obj-$(CONFIG_KSU)' drivers/Makefile
           echo "BakaSU commit: $(git -C KernelSU rev-parse --short HEAD)"
 
-      - name: Patch SUSFS 4.19 + inline hook
+      - name: Patch SUSFS 4.19 + inline hook + compat fs_context
         if: env.SKIP_SUSFS != '1'
         working-directory: kernel
         run: |
@@ -140,6 +140,57 @@ jobs:
           patch -p1 --forward --fuzz=3 < susfs_patch_to_4.19.patch || true
           # Inline hook resmi (disarankan untuk 4.19, bukan syscall-hook GKI2).
           bash "../$PATCH_DIR/Patches/susfs_inline_hook_patches.sh"
+
+          # --- Compat fix -------------------------------------------------------
+          # Hunk upstream untuk vfs_kern_mount() mengasumsikan VFS lama yang
+          # memanggil alloc_vfsmnt(name) langsung. Kernel 4.19.325 sudah pakai
+          # fs_context: vfs_kern_mount() -> fc_mount() -> vfs_create_mount().
+          # Jadi hook yang sama dipasang di vfs_create_mount() (idempoten).
+          python3 - <<'PYFIX'
+          import pathlib, sys
+
+          p = pathlib.Path("fs/namespace.c")
+          s = p.read_text()
+
+          upstream_hook = 'mnt = susfs_alloc_non_unshare_ksu_vfsmnt(name ?:"none");'
+          if upstream_hook in s:
+              print("[compat] Hook vfs_kern_mount() sudah ada dari patch upstream; lewati.")
+              sys.exit(0)
+
+          compat_marker = "// Backport SUSFS mount hook untuk VFS berbasis fs_context."
+          if compat_marker in s:
+              print("[compat] Hook vfs_create_mount() sudah terpasang sebelumnya; lewati.")
+              sys.exit(0)
+
+          needle = '\tmnt = alloc_vfsmnt(fc->source ?: "none");\n\tif (!mnt)\n\t\treturn ERR_PTR(-ENOMEM);\n'
+          if s.count(needle) != 1:
+              print("::error::Compat fix gagal: allocator vfs_create_mount() tidak ditemukan tepat satu kali.")
+              sys.exit(1)
+
+          replacement = (
+              "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+              "\t// Backport SUSFS mount hook untuk VFS berbasis fs_context.\n"
+              "\t// vfs_kern_mount() -> fc_mount() -> vfs_create_mount(), jadi hook di sini.\n"
+              "\tif (static_branch_unlikely(&susfs_is_sdcard_android_data_not_decrypted)) {\n"
+              "\t\tif (susfs_is_current_ksu_domain()) {\n"
+              "\t\t\tmnt = susfs_alloc_non_unshare_ksu_vfsmnt(fc->source ?: \"none\");\n"
+              "\t\t\tgoto bypass_orig_flow;\n"
+              "\t\t}\n"
+              "\t}\n"
+              "#endif // CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+              "\tmnt = alloc_vfsmnt(fc->source ?: \"none\");\n"
+              "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+              "bypass_orig_flow:\n"
+              "#endif // CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+              "\tif (!mnt)\n"
+              "\t\treturn ERR_PTR(-ENOMEM);\n"
+          )
+          p.write_text(s.replace(needle, replacement, 1))
+          pathlib.Path("fs/namespace.c.rej").unlink(missing_ok=True)
+          print("[compat] Hook SUSFS dipindahkan ke vfs_create_mount(); fs/namespace.c.rej dihapus.")
+          PYFIX
+          # ----------------------------------------------------------------------
+
           REJ_COUNT=$(find . -type f -name '*.rej' | wc -l)
           echo "Jumlah file .rej: $REJ_COUNT"
           if [ "$REJ_COUNT" -gt 0 ]; then
