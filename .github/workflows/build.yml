@@ -1,317 +1,292 @@
-name: Build Kernel earth (Redmi 12C) - BakaSU + SUSFS 4.19
+# Build kernel Redmi 12C / Poco C55 (earth) untuk LineageOS 24.0
+#
+# Fakta yang sudah diverifikasi dari source:
+#   - Repo resmi: https://github.com/LineageOS/android_kernel_xiaomi_earth
+#   - Branch default / target: lineage-24.0 (Android 17)
+#   - Kernel: Linux 4.19.325
+#   - Defconfig: arch/arm64/configs/earth_defconfig
+#     (CONFIG_ARCH_MTK_PROJECT="earth", CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE=y,
+#      CONFIG_BUILD_ARM64_DTB_OVERLAY_IMAGE=y, CONFIG_LTO_CLANG=y, CONFIG_CFI_CLANG=y)
+#   - Toolchain sesuai BoardConfig.mk: clang-r416183b + GCC AOSP 4.9
+#   - Hasil: Image.gz-dtb (sudah berisi mt6768.dtb + earth.dtbo)
+#
+# Cara pakai: taruh file ini di .github/workflows/build_kernel.yml pada repo
+# kosong milik Anda, commit, lalu jalankan lewat tab Actions -> "Run workflow".
+
+name: Build Kernel - Redmi 12C (earth) / LineageOS 24.0
 
 on:
   workflow_dispatch:
     inputs:
       kernel_branch:
-        description: "Branch source kernel LineageOS"
+        description: 'Branch kernel LineageOS'
+        type: choice
         required: true
-        default: "lineage-23.2"
+        default: lineage-24.0
+        options:
+          - lineage-24.0
+          - lineage-23.2
+          - lineage-23.0
+          - lineage-22.2
+          - lineage-21
       defconfig:
-        description: "Nama defconfig di arch/arm64/configs"
+        description: 'Defconfig (auto = cari otomatis untuk earth)'
+        type: string
+        required: false
+        default: auto
+      anykernel_repo:
+        description: 'Template AnyKernel3 untuk earth'
+        type: string
         required: true
-        default: "earth_defconfig"
-      bakasu_ref:
-        description: "Tag/commit BakaSU (kosong = main terbaru)"
+        default: https://github.com/user25-dev/AnyKernel3.git
+      anykernel_branch:
+        description: 'Branch template AnyKernel3'
+        type: string
+        required: true
+        default: main
+      zip_name:
+        description: 'Nama file zip flashable'
+        type: string
+        required: true
+        default: Kernel-Earth-LineageOS24.zip
+      jobs:
+        description: 'Jumlah job make paralel (kosong = nproc)'
+        type: string
         required: false
-        default: ""
-      skip_susfs:
-        description: "Lewati patch SUSFS (1 = ya)"
+        default: ''
+      use_ccache:
+        description: 'Gunakan ccache + cache antar run'
+        type: boolean
         required: false
-        default: "0"
-      ignore_rejects:
-        description: "Lanjut build walau ada file .rej (1 = ya)"
-        required: false
-        default: "0"
-  push:
-    branches: [main, master]
-    paths:
-      - ".github/workflows/build_kernel.yml"
+        default: true
 
 permissions:
   contents: read
 
-concurrency:
-  group: earth-kernel-${{ github.ref }}
-  cancel-in-progress: true
-
-env:
-  KERNEL_URL: https://github.com/LineageOS/android_kernel_xiaomi_earth.git
-  PATCH_URL: https://github.com/JackA1ltman/NonGKI_Kernel_Build_2nd.git
-  PATCH_BRANCH: mainline
-  BAKASU_SETUP_URL: https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh
-  # Clang 14.0.6 yang dipakai LineageOS untuk kernel earth (lihat BoardConfig.mk
-  # TARGET_KERNEL_CLANG_VERSION := r416183b). Kompatibel dengan kernel 4.19.
-  CLANG_URL: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android12-release/clang-r416183b.tar.gz
-  CLANG_ARCHIVE: clang-r416183b.tar.gz
-  AK3_URL: https://github.com/osm0sis/AnyKernel3.git
-  KERNEL_DIR: kernel
-  PATCH_DIR: patches
-  TC_DIR: toolchain/clang
-  OUT_DIR: out
-  AK3_DIR: AnyKernel3
-  ARTIFACT_DIR: artifacts
-
 jobs:
   build:
-    name: Build earth arm64 (BakaSU + SUSFS)
-    runs-on: ubuntu-22.04
-    timeout-minutes: 300
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    env:
+      DEVICE: earth
+      ARCH: arm64
+      SUBARCH: arm64
+      LLVM: '1'
+      LLVM_IAS: '1'
+      CC: clang
+      LD: ld.lld
+      AR: llvm-ar
+      NM: llvm-nm
+      OBJCOPY: llvm-objcopy
+      OBJDUMP: llvm-objdump
+      READELF: llvm-readelf
+      STRIP: llvm-strip
+      # Kernel 4.19 tidak membaca CLANG_TRIPLE, tapi diset sesuai permintaan
+      # dan tidak berbahaya. Target triple diambil dari CROSS_COMPILE oleh kbuild.
+      CLANG_TRIPLE: aarch64-linux-gnu-
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
 
     steps:
-      - name: Checkout repo (cukup file workflow ini)
+      - name: Checkout repository (boleh kosong)
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
 
-      - name: Resolve parameter
+      - name: 1. Install dependency kompilasi kernel Android
         run: |
-          echo "KERNEL_BRANCH=${{ inputs.kernel_branch || 'lineage-23.2' }}" >> "$GITHUB_ENV"
-          echo "DEFCONFIG=${{ inputs.defconfig || 'earth_defconfig' }}" >> "$GITHUB_ENV"
-          echo "BAKASU_REF=${{ inputs.bakasu_ref || '' }}" >> "$GITHUB_ENV"
-          echo "SKIP_SUSFS=${{ inputs.skip_susfs || '0' }}" >> "$GITHUB_ENV"
-          echo "IGNORE_REJECTS=${{ inputs.ignore_rejects || '0' }}" >> "$GITHUB_ENV"
-
-      - name: Install dependency build
-        run: |
-          sudo apt-get update
+          set -euo pipefail
+          sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            bc bison flex build-essential ca-certificates curl git-core \
-            gcc-aarch64-linux-gnu libelf-dev libssl-dev libncurses-dev \
-            xz-utils zip unzip python3 rsync zlib1g-dev
-          sudo rm -rf /var/lib/apt/lists/*
+            bc bison flex build-essential libssl-dev libncurses-dev \
+            libelf-dev libyaml-dev zip unzip curl wget git ccache \
+            xz-utils file python3 rsync device-tree-compiler ca-certificates
+          echo "Runner  : $(. /etc/os-release && echo "$PRETTY_NAME")"
+          echo "Make    : $(make --version | head -n1)"
+          echo "CC host : $(gcc --version | head -n1)"
 
-      - name: Cache arsip toolchain Clang
-        id: cache-clang
+      - name: Cache ccache
+        if: ${{ inputs.use_ccache }}
         uses: actions/cache@v4
         with:
-          path: ${{ env.CLANG_ARCHIVE }}
-          key: aosp-clang-r416183b-v1
+          path: .ccache
+          key: ccache-earth-${{ inputs.kernel_branch }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-earth-${{ inputs.kernel_branch }}-
 
-      - name: Download Clang r416183b (jika belum ter-cache)
-        if: steps.cache-clang.outputs.cache-hit != 'true'
+      - name: 2. Unduh prebuilt toolchain (AOSP Clang + GCC cross-compiler)
+        env:
+          CLANG_REPO: https://github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r416183b.git
+          CLANG_BRANCH: lineage-20.0
+          GCC64_REPO: https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9.git
+          GCC64_BRANCH: lineage-19.1
+          GCC32_REPO: https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_arm_arm-linux-androideabi-4.9.git
+          GCC32_BRANCH: lineage-19.1
         run: |
-          curl -L --fail --retry 3 --retry-delay 5 -o "$CLANG_ARCHIVE" "$CLANG_URL"
+          set -euo pipefail
+          mkdir -p toolchain
+          git clone --depth=1 --branch "$CLANG_BRANCH" "$CLANG_REPO" toolchain/clang
+          git clone --depth=1 --branch "$GCC64_BRANCH" "$GCC64_REPO" toolchain/gcc64
+          git clone --depth=1 --branch "$GCC32_BRANCH" "$GCC32_REPO" toolchain/gcc32
 
-      - name: Extract Clang & siapkan PATH
-        run: |
-          mkdir -p "$TC_DIR"
-          tar -xf "$CLANG_ARCHIVE" -C "$TC_DIR" --strip-components=1
-          echo "$GITHUB_WORKSPACE/$TC_DIR/bin" >> "$GITHUB_PATH"
-          echo "LD_LIBRARY_PATH=$GITHUB_WORKSPACE/$TC_DIR/lib64" >> "$GITHUB_ENV"
-          "$TC_DIR/bin/clang" --version | head -n 1
+          test -x toolchain/clang/bin/clang
+          test -x toolchain/clang/bin/ld.lld
+          test -x toolchain/gcc64/bin/aarch64-linux-android-gcc
+          test -x toolchain/gcc32/bin/arm-linux-androideabi-gcc
 
-      - name: Clone kernel (shallow, tanpa fork)
-        run: |
-          git clone --depth=1 --single-branch -b "$KERNEL_BRANCH" \
-            "$KERNEL_URL" "$KERNEL_DIR"
-          KVER=$(awk '/^VERSION =/{v=$3}/^PATCHLEVEL =/{p=$3}/^SUBLEVEL =/{s=$3}END{print v"."p"."s}' "$KERNEL_DIR/Makefile")
-          echo "Kernel version terdeteksi: $KVER"
-          test -f "$KERNEL_DIR/arch/arm64/configs/$DEFCONFIG"
+          echo "Compiler: $(toolchain/clang/bin/clang --version | head -n1)"
+          echo "Cross64 : $(toolchain/gcc64/bin/aarch64-linux-android-gcc --version | head -n1)"
+          echo "Cross32 : $(toolchain/gcc32/bin/arm-linux-androideabi-gcc --version | head -n1)"
 
-      - name: Clone repository patch (shallow)
-        if: env.SKIP_SUSFS != '1'
+      - name: 3. Atur environment compiler (ARCH / CROSS_COMPILE / CLANG_TRIPLE)
+        env:
+          USE_CCACHE: ${{ inputs.use_ccache }}
         run: |
-          git clone --depth=1 --single-branch -b "$PATCH_BRANCH" \
-            "$PATCH_URL" "$PATCH_DIR"
-          test -f "$PATCH_DIR/Patches/Patch/susfs_patch_to_4.19.patch"
-          test -f "$PATCH_DIR/Patches/susfs_inline_hook_patches.sh"
+          set -euo pipefail
+          CLANG_BIN="$GITHUB_WORKSPACE/toolchain/clang/bin"
+          GCC64_BIN="$GITHUB_WORKSPACE/toolchain/gcc64/bin"
+          GCC32_BIN="$GITHUB_WORKSPACE/toolchain/gcc32/bin"
 
-      - name: Integrasi BakaSU (setup.sh resmi)
-        working-directory: kernel
-        run: |
-          curl -LSs "$BAKASU_SETUP_URL" -o bakasu_setup.sh
-          if [ -n "$BAKASU_REF" ]; then
-            sh bakasu_setup.sh "$BAKASU_REF"
-          else
-            sh bakasu_setup.sh
+          echo "CROSS_COMPILE=$GCC64_BIN/aarch64-linux-android-" >> "$GITHUB_ENV"
+          echo "CROSS_COMPILE_ARM32=$GCC32_BIN/arm-linux-androideabi-" >> "$GITHUB_ENV"
+          echo "GCC_TOOLCHAIN_DIR=$GCC64_BIN" >> "$GITHUB_ENV"
+
+          # ccache dipasang lewat wrapper "clang" agar LLVM=1 tetap memakai
+          # variabel CC/LD bawaan kbuild (CC_VERSION_TEXT tetap terdeteksi).
+          if [ "$USE_CCACHE" = "true" ]; then
+            mkdir -p "$GITHUB_WORKSPACE/toolchain/wrapper" "$CCACHE_DIR"
+            cat > "$GITHUB_WORKSPACE/toolchain/wrapper/clang" <<EOF
+          #!/bin/sh
+          exec ccache "$CLANG_BIN/clang" "\$@"
+          EOF
+            cat > "$GITHUB_WORKSPACE/toolchain/wrapper/clang++" <<EOF
+          #!/bin/sh
+          exec ccache "$CLANG_BIN/clang++" "\$@"
+          EOF
+            chmod +x "$GITHUB_WORKSPACE/toolchain/wrapper/clang" \
+                     "$GITHUB_WORKSPACE/toolchain/wrapper/clang++"
+            echo "$GITHUB_WORKSPACE/toolchain/wrapper" >> "$GITHUB_PATH"
           fi
-          test -L drivers/kernelsu
-          grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig
-          grep -q 'obj-$(CONFIG_KSU)' drivers/Makefile
-          echo "BakaSU commit: $(git -C KernelSU rev-parse --short HEAD)"
 
-      - name: Patch SUSFS 4.19 + inline hook + compat fs_context
-        if: env.SKIP_SUSFS != '1'
-        working-directory: kernel
+          echo "$CLANG_BIN" >> "$GITHUB_PATH"
+          echo "$GCC64_BIN" >> "$GITHUB_PATH"
+          echo "$GCC32_BIN" >> "$GITHUB_PATH"
+
+          echo "ARCH=$ARCH / SUBARCH=$SUBARCH / LLVM=$LLVM / LLVM_IAS=$LLVM_IAS"
+          echo "CC=$(command -v clang)"
+          echo "LD=$(command -v ld.lld)"
+
+      - name: 4. Clone source kernel resmi LineageOS (--depth=1)
+        env:
+          BRANCH: ${{ inputs.kernel_branch }}
         run: |
-          cp "../$PATCH_DIR/Patches/Patch/susfs_patch_to_4.19.patch" .
-          # --forward membuat patch idempoten; fuzz menoleransi sedikit beda konteks.
-          patch -p1 --forward --fuzz=3 < susfs_patch_to_4.19.patch || true
-          # Inline hook resmi (disarankan untuk 4.19, bukan syscall-hook GKI2).
-          bash "../$PATCH_DIR/Patches/susfs_inline_hook_patches.sh"
+          set -euo pipefail
+          git clone --depth=1 --branch "$BRANCH" \
+            https://github.com/LineageOS/android_kernel_xiaomi_earth.git kernel
+          cd kernel
+          echo "Branch : $(git rev-parse --abbrev-ref HEAD)"
+          echo "Commit : $(git rev-parse HEAD)"
+          echo "Version: $(head -n 3 Makefile | tr '\n' ' ')"
 
-          # --- Compat fix -------------------------------------------------------
-          # Hunk upstream untuk vfs_kern_mount() mengasumsikan VFS lama yang
-          # memanggil alloc_vfsmnt(name) langsung. Kernel 4.19.325 sudah pakai
-          # fs_context: vfs_kern_mount() -> fc_mount() -> vfs_create_mount().
-          # Jadi hook yang sama dipasang di vfs_create_mount() (idempoten).
-          python3 - <<'PYFIX'
-          import pathlib, sys
+      - name: 5. Cari defconfig earth & kompilasi penuh
+        env:
+          DEFCONFIG_INPUT: ${{ inputs.defconfig }}
+          JOBS_INPUT: ${{ inputs.jobs }}
+        run: |
+          set -euo pipefail
+          cd kernel
 
-          p = pathlib.Path("fs/namespace.c")
-          s = p.read_text()
-
-          upstream_hook = 'mnt = susfs_alloc_non_unshare_ksu_vfsmnt(name ?:"none");'
-          if upstream_hook in s:
-              print("[compat] Hook vfs_kern_mount() sudah ada dari patch upstream; lewati.")
-              sys.exit(0)
-
-          compat_marker = "// Backport SUSFS mount hook untuk VFS berbasis fs_context."
-          if compat_marker in s:
-              print("[compat] Hook vfs_create_mount() sudah terpasang sebelumnya; lewati.")
-              sys.exit(0)
-
-          needle = '\tmnt = alloc_vfsmnt(fc->source ?: "none");\n\tif (!mnt)\n\t\treturn ERR_PTR(-ENOMEM);\n'
-          if s.count(needle) != 1:
-              print("::error::Compat fix gagal: allocator vfs_create_mount() tidak ditemukan tepat satu kali.")
-              sys.exit(1)
-
-          replacement = (
-              "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
-              "\t// Backport SUSFS mount hook untuk VFS berbasis fs_context.\n"
-              "\t// vfs_kern_mount() -> fc_mount() -> vfs_create_mount(), jadi hook di sini.\n"
-              "\tif (static_branch_unlikely(&susfs_is_sdcard_android_data_not_decrypted)) {\n"
-              "\t\tif (susfs_is_current_ksu_domain()) {\n"
-              "\t\t\tmnt = susfs_alloc_non_unshare_ksu_vfsmnt(fc->source ?: \"none\");\n"
-              "\t\t\tgoto bypass_orig_flow;\n"
-              "\t\t}\n"
-              "\t}\n"
-              "#endif // CONFIG_KSU_SUSFS_SUS_MOUNT\n"
-              "\tmnt = alloc_vfsmnt(fc->source ?: \"none\");\n"
-              "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
-              "bypass_orig_flow:\n"
-              "#endif // CONFIG_KSU_SUSFS_SUS_MOUNT\n"
-              "\tif (!mnt)\n"
-              "\t\treturn ERR_PTR(-ENOMEM);\n"
-          )
-          p.write_text(s.replace(needle, replacement, 1))
-          pathlib.Path("fs/namespace.c.rej").unlink(missing_ok=True)
-          print("[compat] Hook SUSFS dipindahkan ke vfs_create_mount(); fs/namespace.c.rej dihapus.")
-          PYFIX
-          # ----------------------------------------------------------------------
-
-          REJ_COUNT=$(find . -type f -name '*.rej' | wc -l)
-          echo "Jumlah file .rej: $REJ_COUNT"
-          if [ "$REJ_COUNT" -gt 0 ]; then
-            find . -type f -name '*.rej' -print -exec sed -n '1,60p' {} \;
-            if [ "$IGNORE_REJECTS" != '1' ]; then
-              echo "::error::Patch SUSFS menghasilkan $REJ_COUNT file .rej. Lihat log & artifact rejects."
-              exit 1
+          DEFCONFIG="$DEFCONFIG_INPUT"
+          if [ -z "$DEFCONFIG" ] || [ "$DEFCONFIG" = "auto" ]; then
+            # Cari defconfig yang menyebut nama device earth ...
+            DEFCONFIG="$(find arch/arm64/configs -maxdepth 1 -type f \
+              -name '*earth*defconfig' -printf '%f\n' | sort | head -n1)"
+            # ... kalau tidak ada, cari dari isi defconfig-nya.
+            if [ -z "$DEFCONFIG" ]; then
+              MATCH="$(grep -rl 'CONFIG_ARCH_MTK_PROJECT="earth"' \
+                arch/arm64/configs | head -n1 || true)"
+              [ -n "$MATCH" ] && DEFCONFIG="$(basename "$MATCH")"
             fi
           fi
 
-      - name: Tambah opsi KSU/SUSFS ke defconfig
-        working-directory: kernel
-        run: |
-          CFG="arch/arm64/configs/$DEFCONFIG"
-          test -f "$CFG"
-          {
-            printf '\n# --- BakaSU + SUSFS (generated by GitHub Actions) ---\n'
-            printf 'CONFIG_KSU=y\n'
-            if [ "$SKIP_SUSFS" != '1' ]; then
-              printf 'CONFIG_KSU_SUSFS=y\n'
-              printf 'CONFIG_KSU_SUSFS_SUS_PATH=y\n'
-              printf 'CONFIG_KSU_SUSFS_SUS_MOUNT=y\n'
-              printf 'CONFIG_KSU_SUSFS_SUS_KSTAT=y\n'
-              printf 'CONFIG_KSU_SUSFS_SPOOF_UNAME=y\n'
-              printf 'CONFIG_KSU_SUSFS_ENABLE_LOG=y\n'
-              printf 'CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y\n'
-              printf 'CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y\n'
-              printf 'CONFIG_KSU_SUSFS_OPEN_REDIRECT=y\n'
-              printf 'CONFIG_KSU_SUSFS_SUS_MAP=y\n'
-              printf 'CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y\n'
-            fi
-          } >> "$CFG"
-          tail -n 15 "$CFG"
-
-      - name: Build kernel (Clang / LLVM)
-        run: |
-          set -o pipefail
-          mkdir -p "$OUT_DIR"
-          ARGS=(
-            -C "$GITHUB_WORKSPACE/$KERNEL_DIR"
-            O="$GITHUB_WORKSPACE/$OUT_DIR"
-            ARCH=arm64
-            CROSS_COMPILE=aarch64-linux-gnu-
-            LLVM=1
-            LLVM_IAS=1
-          )
-          make "${ARGS[@]}" "$DEFCONFIG"
-          make "${ARGS[@]}" olddefconfig
-          make "${ARGS[@]}" -j"$(nproc)" Image.gz-dtb 2>&1 | tee build.log
-          test -s "$OUT_DIR/arch/arm64/boot/Image.gz-dtb"
-
-      - name: Pack AnyKernel3 + kumpulkan artifact
-        run: |
-          mkdir -p "$ARTIFACT_DIR/rejects"
-          git clone --depth=1 "$AK3_URL" "$AK3_DIR"
-          cp "$OUT_DIR/arch/arm64/boot/Image.gz-dtb" "$AK3_DIR/Image.gz-dtb"
-          cat > "$AK3_DIR/anykernel.sh" <<'AK3SCRIPT'
-          ### AnyKernel3 for earth / Redmi 12C (BakaSU + SUSFS)
-          properties() { '
-          kernel.string=BakaSU-SUSFS earth by GitHub Actions
-          do.devicecheck=1
-          do.modules=0
-          do.systemless=1
-          do.cleanup=1
-          do.cleanuponabort=0
-          device.name1=earth
-          device.name2=
-          device.name3=
-          device.name4=
-          device.name5=
-          supported.versions=16
-          supported.patchlevels=
-          supported.vendorpatchlevels=
-          '; }
-
-          BLOCK=auto;
-          IS_SLOT_DEVICE=1;
-          RAMDISK_COMPRESSION=auto;
-          PATCH_VBMETA_FLAG=auto;
-
-          . tools/ak3-core.sh;
-
-          dump_boot;
-          write_boot;
-          AK3SCRIPT
-          (cd "$AK3_DIR" && zip -r9 "$GITHUB_WORKSPACE/$ARTIFACT_DIR/AnyKernel3-earth-BakaSU-SUSFS.zip" . -x ".git/*" "README.md" "*placeholder*")
-          cp "$OUT_DIR/.config" "$ARTIFACT_DIR/final.config"
-          cp "$OUT_DIR/arch/arm64/boot/Image.gz-dtb" "$ARTIFACT_DIR/Image.gz-dtb"
-          cp build.log "$ARTIFACT_DIR/build.log"
-          if [ -d "$KERNEL_DIR" ]; then
-            (cd "$KERNEL_DIR" && find . -type f -name '*.rej' -exec cp --parents {} "$GITHUB_WORKSPACE/$ARTIFACT_DIR/rejects/" \;)
+          if [ -z "$DEFCONFIG" ] || [ ! -f "arch/arm64/configs/$DEFCONFIG" ]; then
+            echo "::error::Defconfig untuk earth tidak ditemukan di arch/arm64/configs/"
+            exit 1
           fi
-          ls -lh "$ARTIFACT_DIR"
+          echo "DEFCONFIG=$DEFCONFIG" >> "$GITHUB_ENV"
+          echo "Defconfig terpilih: $DEFCONFIG"
 
-      - name: Upload artifact
+          JOBS="$JOBS_INPUT"
+          [ -n "$JOBS" ] || JOBS="$(nproc)"
+          echo "Parallel jobs: $JOBS"
+
+          make O=out ARCH=arm64 "$DEFCONFIG"
+          make -j"$JOBS" O=out ARCH=arm64 Image.gz-dtb
+
+      - name: 6. Verifikasi hasil kompilasi
+        run: |
+          set -euo pipefail
+          IMAGE="kernel/out/arch/arm64/boot/Image.gz-dtb"
+          if [ ! -f "$IMAGE" ]; then
+            echo "::error::Image.gz-dtb tidak ditemukan setelah kompilasi"
+            exit 1
+          fi
+          echo "--- Kernel image ---"
+          ls -lh "$IMAGE"
+          file "$IMAGE"
+          echo "--- DTB / DTBO yang dihasilkan ---"
+          find kernel/out/arch/arm64/boot/dts -type f \
+            \( -name '*.dtb' -o -name '*.dtbo' \) -printf '%p (%k KB)\n' | head -n 40
+
+      - name: 7. Siapkan AnyKernel3 dan buat zip flashable
+        env:
+          AK_REPO: ${{ inputs.anykernel_repo }}
+          AK_BRANCH: ${{ inputs.anykernel_branch }}
+          ZIP_NAME: ${{ inputs.zip_name }}
+          BRANCH: ${{ inputs.kernel_branch }}
+        run: |
+          set -euo pipefail
+          git clone --depth=1 --branch "$AK_BRANCH" "$AK_REPO" AnyKernel3
+
+          # Image.gz-dtb sudah menyisipkan mediatek/mt6768.dtb + mediatek/earth.dtbo,
+          # jadi inilah kernel yang harus ditaruh di root AnyKernel3.
+          cp kernel/out/arch/arm64/boot/Image.gz-dtb AnyKernel3/
+
+          # Salinan .dtb/.dtbo disimpan di subfolder untuk referensi/backup.
+          # Jangan ditaruh di root AnyKernel3 (nanti DTB ter-append dua kali).
+          mkdir -p AnyKernel3/kernel_dtb
+          find kernel/out/arch/arm64/boot/dts -type f \
+            \( -name '*.dtb' -o -name '*.dtbo' \) \
+            -exec cp -v {} AnyKernel3/kernel_dtb/ \;
+
+          sed -i "s|^kernel\.string=.*|kernel.string=Kernel earth LineageOS 24.0 ($BRANCH)|" \
+            AnyKernel3/anykernel.sh || true
+          grep -q 'device.name1=earth' AnyKernel3/anykernel.sh \
+            || echo "::warning::Template AnyKernel3 tidak memiliki device.name1=earth"
+
+          cd AnyKernel3
+          zip -r9 "$GITHUB_WORKSPACE/$ZIP_NAME" . -x '*.git*' '*DS_Store*'
+          unzip -t "$GITHUB_WORKSPACE/$ZIP_NAME" | tail -n 2
+          ls -lh "$GITHUB_WORKSPACE/$ZIP_NAME"
+
+      - name: 8. Upload zip flashable sebagai artifact
         uses: actions/upload-artifact@v4
         with:
-          name: earth-bakasu-susfs-${{ github.run_number }}
-          path: ${{ env.ARTIFACT_DIR }}/*
+          name: Kernel-Earth-LineageOS24
+          path: ${{ inputs.zip_name }}
           if-no-files-found: error
           retention-days: 30
 
       - name: Ringkasan build
         run: |
           {
-            echo "### Build kernel earth (Redmi 12C)"
-            echo "- Branch: \`$KERNEL_BRANCH\`"
-            echo "- Defconfig: \`$DEFCONFIG\`"
-            echo "- BakaSU: \`${BAKASU_REF:-main}\`"
-            echo "- SUSFS: $([ "$SKIP_SUSFS" = '1' ] && echo 'dinonaktifkan' || echo 'v2.4.0 + inline hook (backport 4.19)')"
-            echo "- Toolchain: AOSP Clang r416183b + LLVM_IAS"
-            echo "- Artifact: AnyKernel3 zip, Image.gz-dtb, final.config, build.log"
+            echo "### Kernel earth berhasil dibangun ✅"
+            echo ""
+            echo "- Branch     : \`${{ inputs.kernel_branch }}\`"
+            echo "- Defconfig  : \`${{ env.DEFCONFIG }}\`"
+            echo "- Commit     : \`$(git -C kernel rev-parse --short HEAD)\`"
+            echo "- Compiler   : \`$(toolchain/clang/bin/clang --version | head -n1)\`"
+            echo "- Kernel zip : \`${{ inputs.zip_name }}\`"
+            echo ""
+            echo "Flash melalui TWRP / OrangeFox / Lineage Recovery (slot A/B aktif)."
           } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload log saat gagal
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-failure-earth-${{ github.run_number }}
-          path: |
-            build.log
-            kernel/**/*.rej
-          if-no-files-found: warn
-          retention-days: 14
