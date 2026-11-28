@@ -5725,7 +5725,14 @@ index 353fa0ec8..6457d02f0 100644
 diff --git a/KernelSU/kernel/runtime/ksud_integration.c b/KernelSU/kernel/runtime/ksud_integration.c
 --- a/KernelSU/kernel/runtime/ksud_integration.c
 +++ b/KernelSU/kernel/runtime/ksud_integration.c
-@@ -70,6 +70,7 @@
+@@ -58,4 +58,6 @@
+     "on post-fs-data\n"
+     "	start logd\n"
++    // Stage modules updated by the manager before ksud processes them.
++    "	exec u:r:" KERNEL_SU_DOMAIN ":s0 root -- /system/bin/sh -c 'for m in /data/adb/modules_update/*; do [ -d $m ] || continue; n=${m##*/}; d=/data/adb/modules/$n; dis=0; rem=0; [ -f $d/disable ] && dis=1; [ -f $d/remove ] && rem=1; rm -rf $d; cp -a $m $d; [ $dis = 1 ] && : > $d/disable; [ $rem = 1 ] && : > $d/remove; done'\n"
+     // We should wait for the post-fs-data finish
+     "	exec u:r:" KERNEL_SU_DOMAIN ":s0 root -- " KSUD_PATH " post-fs-data\n"
+@@ -70,6 +72,7 @@
      "\n"
  
      "on property:sys.boot_completed=1\n"
