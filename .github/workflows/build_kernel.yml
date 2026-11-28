@@ -53,7 +53,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            git ca-certificates curl bc flex bison libssl-dev libelf-dev \
+            git ca-certificates curl bc flex bison patch libssl-dev libelf-dev \
             libncurses-dev xz-utils zip build-essential \
             gcc-aarch64-linux-gnu device-tree-compiler ccache
           aarch64-linux-gnu-gcc --version | head -1
@@ -77,6 +77,11 @@ jobs:
           bash scripts/cip-upgrade.sh apply 2>&1 | tee "${WORK_DIR}/apply.log"
           grep -E '^(APPLY_STATUS|FILE_COUNT|APPLIED_CLEAN|CONFLICT_COUNT|UNRESOLVED_COUNT|SKIPPED_COUNT|RESULT)=' \
             "${WORK_DIR}/apply.log" >> "$GITHUB_ENV" || true
+
+          # Resolve semua konflik memakai referensi lineage-24.0 + fix error build.
+          bash scripts/cip-fixes.sh 2>&1 | tee "${WORK_DIR}/fixes.log"
+          grep -E '^(FIX_PATCHED|FIX_MERGED|FIX_SKIPPED|RESULT)=' \
+            "${WORK_DIR}/fixes.log" >> "$GITHUB_ENV" || true
 
           echo "localversion-cip : $(cat "${KERNEL_DIR}/localversion-cip")"
           echo "localversion-st  : $(cat "${KERNEL_DIR}/localversion-st")"
@@ -121,6 +126,7 @@ jobs:
             out/arch/arm64/boot/Image.gz-dtb
             cip-work/build.log
             cip-work/apply.log
+            cip-work/fixes.log
             cip-work/detect.env
             kernel/docs/cip-upgrade-report.md
             kernel/CONFLICTS.md
@@ -137,7 +143,8 @@ jobs:
             echo "|---|---|"
             echo "| Defconfig | \`${DEFCONFIG}\` |"
             echo "| Versi | \`$(cat "${KERNEL_DIR}/localversion-cip" 2>/dev/null || echo '?')$(cat "${KERNEL_DIR}/localversion-st" 2>/dev/null || echo '?')\` |"
-            echo "| Apply | ${APPLY_STATUS:-?}: ${APPLIED_CLEAN:-?}/${FILE_COUNT:-?} bersih, unresolved ${UNRESOLVED_COUNT:-?} |"
+            echo "| Apply | ${APPLY_STATUS:-?}: ${APPLIED_CLEAN:-?}/${FILE_COUNT:-?} bersih, konflik ${CONFLICT_COUNT:-?} |"
+            echo "| Resolve | patch ${FIX_PATCHED:-?}, 3-way lineage-24.0 ${FIX_MERGED:-?}, skip ${FIX_SKIPPED:-?} |"
             echo "| Hasil | ${ZIP_READY:-tidak dibuat} |"
             echo ""
             echo "### Cara pakai"
