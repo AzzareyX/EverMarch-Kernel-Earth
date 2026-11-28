@@ -1,11 +1,8 @@
 name: CIP Upgrader - Redmi 12C (earth) - no fork
 
 # Upgrade 4.19.325-cipXXX-stYY -> CIP terbaru TANPA fork.
-# Branch hasil di-push ke "carrier repo" (repo biasa milik Anda, BUKAN fork),
-# lalu PR lintas-repo dibuka ke LineageOS/android_kernel_xiaomi_earth via REST API.
-#
-# Satu-satunya secret yang wajib: CIP_BOT_TOKEN (PAT classic, scope: repo, workflow).
-# Variabel opsional dibaca dari Settings -> Secrets and variables -> Actions -> Variables.
+# TIDAK ada git push, TIDAK ada PR otomatis, TIDAK ada secret/variable.
+# Hasil dikemas sebagai artefak GitHub Actions untuk di-upload manual.
 
 on:
   workflow_dispatch:
@@ -34,11 +31,6 @@ on:
           - none
           - basic
           - deep
-      auto_pr:
-        description: 'Buka PR otomatis ke upstream?'
-        required: true
-        default: true
-        type: boolean
       force_fresh:
         description: 'Hapus cache workspace kernel sebelum jalan (disarankan saat ganti branch)'
         required: false
@@ -53,23 +45,19 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
+  pull-requests: read
 
-# TIDAK ADA secrets/variables yang wajib diisi. Semua nilai sudah ada default.
-# GITHUB_TOKEN bawaan Actions otomatis dipakai untuk push ke repo tempat workflow ini jalan.
+# TIDAK ADA secrets/variables/token yang diperlukan. Semua nilai sudah ada default.
 env:
   UPSTREAM_REPO: LineageOS/android_kernel_xiaomi_earth
-  CARRIER_REPO: ${{ github.repository }}
   BASE_BRANCH: ${{ inputs.base_branch || 'lineage-23.2' }}
   REF_BRANCH: ${{ inputs.ref_branch || 'lineage-24.0' }}
   TARGET: ${{ inputs.target || 'auto' }}
   BUILD_MODE: ${{ inputs.build_mode || 'basic' }}
-  AUTO_PR: ${{ inputs.auto_pr || true }}
   FORCE_FRESH: ${{ inputs.force_fresh || false }}
   KERNEL_DIR: ${{ github.workspace }}/kernel
   WORK_DIR: ${{ github.workspace }}/cip-work
-  BOT_TOKEN: ${{ secrets.CIP_BOT_TOKEN || github.token }}
 
 jobs:
   upgrade:
@@ -93,20 +81,20 @@ jobs:
           git config --global user.email "cip-bot@users.noreply.github.com"
           git config --global pull.rebase false
           git config --global advice.detachedHead false
-          # Hindari fetch blob yang tidak perlu saatquery referensi.
+          # Hindari fetch blob yang tidak perlu saat query referensi.
           git config --global fetch.negotiationAlgorithm skipping
 
       - name: Info konfigurasi (semua otomatis)
         run: |
           set -euo pipefail
           echo "Upstream (baca saja) : ${UPSTREAM_REPO}"
-          echo "Repo tempat push     : ${CARRIER_REPO}"
+          echo "Mode                 : manual (artefak, tanpa push/PR)"
           echo "Base branch          : ${BASE_BRANCH}"
           echo "Branch referensi     : ${REF_BRANCH}"
           echo "Target               : ${TARGET}"
           echo "Build mode           : ${BUILD_MODE}"
           echo ""
-          echo "Tidak perlu secret/variable apa pun. GITHUB_TOKEN bawaan dipakai otomatis."
+          echo "Tidak perlu secret, variable, atau token apa pun."
           if ! command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
             echo "::warning::aarch64-linux-gnu-gcc tidak ditemukan; build test akan dilaporkan gagal."
           fi
@@ -148,31 +136,26 @@ jobs:
           grep -E '^RESULT=' "${WORK_DIR}/build.log" | tail -1 >> "$GITHUB_ENV" || true
           grep -E '^RESULT=' "${WORK_DIR}/build.log" | tail -1 >> "$GITHUB_OUTPUT" || true
 
-      - name: Push branch & buka Pull Request
-        id: publish
+      # TIDAK ada git push / PR otomatis. GitHub menolak push karena objek
+      # shallow hilang; semua keluaran dikemas jadi artefak untuk di-upload manual.
+      - name: Kemas hasil untuk upload manual
+        id: package
         if: env.HAS_CHANGES == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.CIP_BOT_TOKEN || github.token }}
         run: |
-          set -o pipefail
-          # stderr juga masuk ke artifact: pada run gagal publish.log sebelumnya kosong
-          # karena git push / die hanya menulis ke stderr.
-          bash scripts/cip-upgrade.sh publish 2>&1 | tee "${WORK_DIR}/publish.log"
-          publish_rc=${PIPESTATUS[0]}
-          echo "PUBLISH_STATUS=${publish_rc}" >> "$GITHUB_ENV"
-          grep -E '^(BRANCH_NAME|PUSH_STATUS|PR_URL|PR_STATUS|RESULT)=' \
-            "${WORK_DIR}/publish.log" >> "$GITHUB_OUTPUT" || true
-          grep -E '^(PUSH_STATUS|PR_URL|PR_STATUS)=' "${WORK_DIR}/publish.log" \
+          set -euo pipefail
+          bash scripts/cip-upgrade.sh package 2>&1 | tee "${WORK_DIR}/package.log"
+          grep -E '^(PACKAGE_READY|RESULT)=' "${WORK_DIR}/package.log" \
             >> "$GITHUB_ENV" || true
-          grep -E '^RESULT=' "${WORK_DIR}/publish.log" | tail -1 >> "$GITHUB_ENV" || true
-          if (( publish_rc != 0 )); then exit "$publish_rc"; fi
+          grep -E '^(PACKAGE_READY|RESULT)=' "${WORK_DIR}/package.log" \
+            >> "$GITHUB_OUTPUT" || true
 
-      - name: Upload artifact (patch, laporan, log konflik & build)
+      - name: Upload artefak manual (patch + laporan + petunjuk)
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: cip-upgrade-report
+          name: cip-upgrade-manual
           path: |
+            cip-work/manual-upload/**
             cip-work/*.patch
             cip-work/*.log
             cip-work/*.env
@@ -197,12 +180,12 @@ jobs:
             echo "| Branch | \`${BRANCH_NAME:-?}\` |"
             echo "| Apply | ${APPLY_STATUS:-?}: ${APPLIED_CLEAN:-?}/${FILE_COUNT:-?} bersih, auto ${CONFLICT_COUNT:-?}, unresolved ${UNRESOLVED_COUNT:-?}, skip ${SKIPPED_COUNT:-?} |"
             echo "| Build (${BUILD_MODE}) | ${BUILD_STATUS:-skipped} |"
-            echo "| Push | ${PUSH_STATUS:-tidak dijalankan} |"
-            echo "| PR | ${PR_STATUS:-tidak dijalankan} — ${PR_URL:-tidak dibuat} |"
+            echo "| Mode | manual (tanpa push / PR otomatis) |"
+            echo "| Artefak | \`cip-upgrade-manual\` → \`manual-upload/CARA_UPLOAD.md\` |"
             echo ""
             echo "Status akhir: **${RESULT:-unknown}**"
             echo ""
-            echo "> Jika \`UNRESOLVED_COUNT > 0\`, selesaikan konflik di branch lalu update PR."
-            echo "> Jika \`PR_STATUS=link-only\`, cukup klik tautan PR_URL — tidak perlu token atau pengaturan apa pun."
+            echo "> Download artefak **cip-upgrade-manual**, lalu ikuti \`manual-upload/CARA_UPLOAD.md\`."
+            echo "> Jika \`UNRESOLVED_COUNT > 0\`, selesaikan dulu file di \`CONFLICTS.md\` sebelum PR di-merge."
             echo "> Panduan: \`docs/CIP_UPGRADE_GUIDE.md\` dan \`docs/CONFLICT_TIPS.md\`."
           } >> "$GITHUB_STEP_SUMMARY"
