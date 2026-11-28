@@ -5722,3 +5722,14 @@ index 353fa0ec8..6457d02f0 100644
  	/*
  	 * If the policy enables the nnp_nosuid_transition policy capability,
  	 * then we permit transitions under NNP or nosuid if the
+diff --git a/KernelSU/kernel/runtime/ksud_integration.c b/KernelSU/kernel/runtime/ksud_integration.c
+--- a/KernelSU/kernel/runtime/ksud_integration.c
++++ b/KernelSU/kernel/runtime/ksud_integration.c
+@@ -70,6 +70,7 @@
+     "\n"
+ 
+     "on property:sys.boot_completed=1\n"
++    "	exec u:r:" KERNEL_SU_DOMAIN ":s0 root -- " KSUD_PATH " services\n"
+     "	exec u:r:" KERNEL_SU_DOMAIN ":s0 root -- " KSUD_PATH " boot-completed\n"
+     "\n"
+ 
