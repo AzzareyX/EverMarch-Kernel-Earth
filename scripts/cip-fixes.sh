@@ -50,6 +50,7 @@ fi
 patched=0
 merged=0
 skipped=0
+restored=0
 
 for f in "${conflicts[@]}"; do
   [[ -f "$f" ]] || continue
@@ -84,6 +85,34 @@ for f in "${conflicts[@]}"; do
     warn "tidak bisa di-resolve otomatis, versi vendor dipertahankan: $f"
   fi
 done
+
+# --------------------------------------------------- file baru yang diskip --
+# apply melewati file yang belum ada di tree vendor. Padahal fs.h/fs/Makefile dan
+# net/ipv4/Makefile sudah mengacu ke file-file ini -> fatal error saat build.
+# Ambil versi resmi dari tag CIP tujuan (sudah diverifikasi sama dengan
+# lineage-24.0 untuk file-file ini).
+for f in Documentation/netlink/specs/fou.yaml \
+         fs/fs_types.c \
+         include/linux/fs_types.h \
+         net/ipv4/fou_core.c; do
+  [[ -f "$f" ]] && continue
+  if git cat-file -e "${TO_TAG}:${f}" 2>/dev/null; then
+    mkdir -p "$(dirname "$f")"
+    git show "${TO_TAG}:${f}" > "$f"
+    restored=$((restored + 1))
+    log "restore file baru CIP: $f"
+  elif git cat-file -e "${ref_ref}:${f}" 2>/dev/null; then
+    mkdir -p "$(dirname "$f")"
+    git show "${ref_ref}:${f}" > "$f"
+    restored=$((restored + 1))
+    log "restore file baru dari ${REF_BRANCH}: $f"
+  else
+    warn "file baru tidak ditemukan di ${TO_TAG} / ${REF_BRANCH}: $f"
+  fi
+done
+
+# mm/kasan/kasan_init.c sengaja tidak dibuat: vendor sudah memakai
+# mm/kasan/init.c dan arch/*/mm/kasan_init.c, jadi tidak ada yang mengacu.
 
 # ---------------------------------------------------------------- fixed bugs --
 # to_ratio: sched.h sudah u64 -> definisi harus ikut (diverifikasi di lineage-24.0).
@@ -125,4 +154,5 @@ fi
 status "FIX_PATCHED=${patched}"
 status "FIX_MERGED=${merged}"
 status "FIX_SKIPPED=${skipped}"
+status "FIX_RESTORED=${restored}"
 status "RESULT=fixed"
