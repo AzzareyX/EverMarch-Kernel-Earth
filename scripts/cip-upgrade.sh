@@ -9,6 +9,7 @@
 #   init     - clone kernel + fetch branch referensi & remote CIP
 #   detect   - deteksi versi sekarang/target, cetak KEY=VALUE ke stdout
 #   apply    - buat patch CIP, apply --3way, triase konflik, commit
+#   fixes    - (cip-fixes.sh) resolve konflik + fix error build via lineage-24.0
 #   verify   - build test (basic / deep / none)
 #   package  - kemas patch + laporan + petunjuk ke artifact (TANPA push/PR)
 #   publish  - (legacy, tidak dipakai workflow) push + buka PR
@@ -670,7 +671,9 @@ cmd_package() {
   find "$dest/hooks" -maxdepth 1 -type f -delete 2>/dev/null || true
 
   local main_patch="cip-${FROM_TAG}-to-${TO_TAG}.patch"
-  [[ -f "${WORK_DIR}/${main_patch}" ]] && cp "${WORK_DIR}/${main_patch}" "$dest/" || true
+  # Generasi ulang supaya patch ikut memasukkan hasil cip-fixes.sh.
+  git diff --binary --full-index HEAD^ HEAD > "${WORK_DIR}/${main_patch}"
+  cp "${WORK_DIR}/${main_patch}" "$dest/"
   for f in "${WORK_DIR}"/*.log "${WORK_DIR}"/*.env; do
     [[ -f "$f" ]] && cp "$f" "$dest/" || true
   done
@@ -725,6 +728,7 @@ case "$CMD" in
     cmd_detect
     # detect mencetak KEY=VALUE; subcommand berikut baca state.env
     cmd_apply
+    bash "$(dirname "$0")/cip-fixes.sh"
     cmd_verify
     cmd_package
     ;;
