@@ -53,7 +53,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: read
+  contents: write
   pull-requests: write
 
 env:
@@ -94,6 +94,29 @@ jobs:
           # Hindari fetch blob yang tidak perlu saatquery referensi.
           git config --global fetch.negotiationAlgorithm skipping
 
+      - name: Validasi token & carrier repo
+        env:
+          CIP_PAT_SET: ${{ secrets.CIP_BOT_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          echo "UPSTREAM_REPO=${UPSTREAM_REPO}"
+          echo "CARRIER_REPO=${CARRIER_REPO}"
+          echo "CIP_BOT_TOKEN=${CIP_PAT_SET}"
+          if [[ -z "${CARRIER_REPO}" || "${CARRIER_REPO}" != */* ]]; then
+            echo "::error::CARRIER_REPO kosong. Isi Settings -> Variables -> CARRIER_REPO dengan 'owner/repo' (bukan fork)."
+            exit 1
+          fi
+          if [[ "${CIP_PAT_SET}" != "true" ]]; then
+            if [[ "${AUTO_PR}" == "true" && "${CARRIER_REPO}" != "${UPSTREAM_REPO}" ]]; then
+              echo "::error::CIP_BOT_TOKEN wajib untuk push + PR lintas-repo (PAT classic, scope repo)."
+              exit 1
+            fi
+            echo "::warning::CIP_BOT_TOKEN tidak diset; memakai GITHUB_TOKEN (hanya works jika CARRIER_REPO == UPSTREAM_REPO)."
+          fi
+          if ! command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
+            echo "::warning::aarch64-linux-gnu-gcc tidak ditemukan; build test akan gagal."
+          fi
+
       - name: Deteksi versi & pilih target
         id: detect
         run: |
@@ -128,7 +151,8 @@ jobs:
           set -o pipefail
           bash scripts/cip-upgrade.sh verify 2>&1 | tee "${WORK_DIR}/build.log"
           echo "BUILD_STATUS=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
-          grep -E '^RESULT=' "${WORK_DIR}/build.log" >> "$GITHUB_ENV" || true
+          grep -E '^RESULT=' "${WORK_DIR}/build.log" | tail -1 >> "$GITHUB_ENV" || true
+          grep -E '^RESULT=' "${WORK_DIR}/build.log" | tail -1 >> "$GITHUB_OUTPUT" || true
 
       - name: Push branch & buka Pull Request
         id: publish
@@ -136,10 +160,18 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.CIP_BOT_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
-          set -euo pipefail
-          bash scripts/cip-upgrade.sh publish | tee "${WORK_DIR}/publish.log"
-          grep -E '^(BRANCH_NAME|PR_URL|RESULT)=' "${WORK_DIR}/publish.log" >> "$GITHUB_OUTPUT" || true
-          grep -E '^RESULT=' "${WORK_DIR}/publish.log" >> "$GITHUB_ENV" || true
+          set -o pipefail
+          # stderr juga masuk ke artifact: pada run gagal publish.log sebelumnya kosong
+          # karena git push / die hanya menulis ke stderr.
+          bash scripts/cip-upgrade.sh publish 2>&1 | tee "${WORK_DIR}/publish.log"
+          publish_rc=${PIPESTATUS[0]}
+          echo "PUBLISH_STATUS=${publish_rc}" >> "$GITHUB_ENV"
+          grep -E '^(BRANCH_NAME|PUSH_STATUS|PR_URL|PR_STATUS|RESULT)=' \
+            "${WORK_DIR}/publish.log" >> "$GITHUB_OUTPUT" || true
+          grep -E '^(PUSH_STATUS|PR_URL|PR_STATUS)=' "${WORK_DIR}/publish.log" \
+            >> "$GITHUB_ENV" || true
+          grep -E '^RESULT=' "${WORK_DIR}/publish.log" | tail -1 >> "$GITHUB_ENV" || true
+          if (( publish_rc != 0 )); then exit "$publish_rc"; fi
 
       - name: Upload artifact (patch, laporan, log konflik & build)
         if: always()
@@ -171,7 +203,8 @@ jobs:
             echo "| Branch | \`${BRANCH_NAME:-?}\` |"
             echo "| Apply | ${APPLY_STATUS:-?}: ${APPLIED_CLEAN:-?}/${FILE_COUNT:-?} bersih, auto ${CONFLICT_COUNT:-?}, unresolved ${UNRESOLVED_COUNT:-?}, skip ${SKIPPED_COUNT:-?} |"
             echo "| Build (${BUILD_MODE}) | ${BUILD_STATUS:-skipped} |"
-            echo "| PR | ${PR_URL:-tidak dibuat} |"
+            echo "| Push | ${PUSH_STATUS:-tidak dijalankan} |"
+            echo "| PR | ${PR_STATUS:-tidak dijalankan} — ${PR_URL:-tidak dibuat} |"
             echo ""
             echo "Status akhir: **${RESULT:-unknown}**"
             echo ""
