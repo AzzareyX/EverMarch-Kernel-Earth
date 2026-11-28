@@ -10,17 +10,17 @@
 #   detect   - deteksi versi sekarang/target, cetak KEY=VALUE ke stdout
 #   apply    - buat patch CIP, apply --3way, triase konflik, commit
 #   verify   - build test (basic / deep / none)
-#   publish  - push branch ke carrier repo + buka PR lintas-repo (tanpa fork)
-#   run      - init -> detect -> apply -> verify -> publish
+#   package  - kemas patch + laporan + petunjuk ke artifact (TANPA push/PR)
+#   publish  - (legacy, tidak dipakai workflow) push + buka PR
+#   run      - init -> detect -> apply -> verify -> package
 #
 # Env penting:
 #   UPSTREAM_REPO  LineageOS/android_kernel_xiaomi_earth
-#   CARRIER_REPO   repo biasa milik Anda (BUKAN fork) tempat branch di-push
 #   BASE_BRANCH    lineage-23.2   REF_BRANCH lineage-24.0
 #   TARGET         auto | 137 | cip137 | cip137-st21 | 4.19.325-cip137-st21
 #   BUILD_MODE     none | basic | deep
 #   KERNEL_DIR     ./kernel      WORK_DIR ./cip-work
-#   BOT_TOKEN      PAT dengan scope repo (diperluan untuk push + PR)
+#   Tidak ada token/secret yang diperlukan untuk alur artifact.
 # =============================================================================
 
 set -Eeuo pipefail
@@ -523,7 +523,10 @@ cmd_verify() {
 }
 
 # --------------------------------------------------------------- publish ----
+# LEGACY / tidak dipakai workflow. Disimpan hanya kalau Anda ingin mencoba push
+# manual dari lokal dengan repo carrier sendiri. Mode resmi adalah `package`.
 cmd_publish() {
+  warn "subcommand 'publish' adalah legacy — workflow memakai 'package' (artefak manual)"
   load_state
   if [[ -f "${WORK_DIR}/result.env" ]]; then
     # shellcheck disable=SC1090
@@ -531,8 +534,8 @@ cmd_publish() {
   fi
   cd "$KERNEL_DIR"
 
-  # Workflow selalu mengisi CARRIER_REPO = github.repository dan BOT_TOKEN =
-  # GITHUB_TOKEN. Untuk pemakaian lokal, ambil dari env standar GitHub bila ada.
+  # Pemakaian lokal: isi CARRIER_REPO dan BOT_TOKEN sendiri bila ingin mencoba.
+  # Workflow tidak memanggil fungsi ini lagi.
   [[ -n "$CARRIER_REPO" ]] || CARRIER_REPO="${GITHUB_REPOSITORY:-}"
   [[ -n "$BOT_TOKEN" ]] || BOT_TOKEN="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
 
@@ -567,7 +570,7 @@ ASKPASS
     status "BRANCH_NAME=${BRANCH_NAME}"
     set_result "publish-failed"
     status "RESULT=${RESULT}"
-    die "git push gagal (rc=${push_rc}). Pastikan workflow berjalan di repo yang sama dengan CARRIER_REPO dan izin contents:write aktif (sudah di .yml)."
+    die "git push gagal (rc=${push_rc}). Mode resmi tidak memakai push — gunakan 'bash scripts/cip-upgrade.sh package' lalu upload artefaknya."
   fi
   status "PUSH_STATUS=pushed"
 
@@ -649,21 +652,83 @@ ASKPASS
   status "RESULT=${RESULT:-pushed}"
 }
 
+# --------------------------------------------------------------- package ----
+# Tidak push, tidak PR, tidak butuh token. Semua hasil dikumpulkan jadi file
+# yang bisa di-download dari GitHub Actions artifact lalu di-upload manual.
+cmd_package() {
+  load_state
+  if [[ -f "${WORK_DIR}/result.env" ]]; then
+    # shellcheck disable=SC1090
+    source "${WORK_DIR}/result.env"
+  fi
+  cd "$KERNEL_DIR"
+
+  local dest="${WORK_DIR}/manual-upload"
+  mkdir -p "$dest"
+  find "$dest" -maxdepth 1 -type f -delete 2>/dev/null || true
+  mkdir -p "$dest/hooks"
+  find "$dest/hooks" -maxdepth 1 -type f -delete 2>/dev/null || true
+
+  local main_patch="cip-${FROM_TAG}-to-${TO_TAG}.patch"
+  [[ -f "${WORK_DIR}/${main_patch}" ]] && cp "${WORK_DIR}/${main_patch}" "$dest/" || true
+  for f in "${WORK_DIR}"/*.log "${WORK_DIR}"/*.env; do
+    [[ -f "$f" ]] && cp "$f" "$dest/" || true
+  done
+  for f in "${WORK_DIR}"/hooks/*.patch; do
+    [[ -f "$f" ]] && cp "$f" "$dest/hooks/" || true
+  done
+  [[ -f docs/cip-upgrade-report.md ]] && cp docs/cip-upgrade-report.md "$dest/" || true
+  [[ -f CONFLICTS.md ]] && cp CONFLICTS.md "$dest/" || true
+
+  # Patch final yang siap dipakai di clone bersih (self-contained, tidak
+  # bergantung pada objek git lokal yang hilang).
+  git format-patch -1 --stdout HEAD > "$dest/0001-cip-upgrade.patch" 2>/dev/null || true
+  git diff --binary --full-index HEAD^ HEAD > "$dest/cip-upgrade-full.patch" 2>/dev/null || true
+
+  cat > "$dest/CARA_UPLOAD.md" <<EOF
+# Cara upload manual (tanpa bot, tanpa token)
+
+1. Download artifact **cip-upgrade-manual** lalu ekstrak.
+2. Di komputer Anda:
+   \`\`\`bash
+   git clone --branch ${BASE_BRANCH} \\
+     https://github.com/${UPSTREAM_REPO}.git earth-cip
+   cd earth-cip
+   git am ../0001-cip-upgrade.patch
+   # kalau git am gagal, pakai: git apply ../cip-upgrade-full.patch
+   \`\`\`
+3. Branch hasil: \`${BRANCH_NAME}\`
+   \`\`\`bash
+   git checkout -b ${BRANCH_NAME}
+   git push origin HEAD:${BRANCH_NAME}
+   \`\`\`
+4. Buka PR manual:
+   https://github.com/${UPSTREAM_REPO}/compare/${BASE_BRANCH}...<USER>:${BRANCH_NAME}
+
+Catatan: \`CONFLICTS.md\` berisi file yang sengaja dibiarkan memakai versi ours.
+Selesaikan dulu sebelum PR di-merge. Detail ada di \`docs/cip-upgrade-report.md\`.
+EOF
+
+  status "PACKAGE_READY=${dest}"
+  status "RESULT=${RESULT:-pushed}"
+}
+
 case "$CMD" in
   init)    cmd_init "$@" ;;
   detect)  cmd_detect "$@" ;;
   apply)   cmd_apply "$@" ;;
   verify)  cmd_verify "$@" ;;
   publish) cmd_publish "$@" ;;
+  package) cmd_package "$@" ;;
   run)
     cmd_init
     cmd_detect
     # detect mencetak KEY=VALUE; subcommand berikut baca state.env
     cmd_apply
     cmd_verify
-    cmd_publish
+    cmd_package
     ;;
   *)
-    die "subcommand tidak dikenali: $CMD (pilih: init|detect|apply|verify|publish|run)"
+    die "subcommand tidak dikenali: $CMD (pilih: init|detect|apply|verify|publish|package|run)"
     ;;
 esac
