@@ -80,7 +80,7 @@ jobs:
 
           # Resolve semua konflik memakai referensi lineage-24.0 + fix error build.
           bash scripts/cip-fixes.sh 2>&1 | tee "${WORK_DIR}/fixes.log"
-          grep -E '^(FIX_PATCHED|FIX_MERGED|FIX_SKIPPED|FIX_RESTORED|RESULT)=' \
+          grep -E '^(FIX_PATCHED|FIX_MERGED|FIX_SKIPPED|FIX_RESTORED|FIX_BPF|RESULT)=' \
             "${WORK_DIR}/fixes.log" >> "$GITHUB_ENV" || true
 
           echo "localversion-cip : $(cat "${KERNEL_DIR}/localversion-cip")"
