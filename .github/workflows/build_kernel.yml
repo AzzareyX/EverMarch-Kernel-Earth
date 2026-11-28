@@ -1,0 +1,151 @@
+name: Build Kernel CIP 137 - earth (tanpa PC)
+
+# Jalankan dari browser GitHub saja.
+# Tidak ada PC, tidak ada git push, tidak ada PR, tidak ada token/secret.
+# Hasil akhir: zip AnyKernel3 yang siap di-flash lewat recovery.
+
+on:
+  workflow_dispatch:
+    inputs:
+      defconfig:
+        description: 'Defconfig kernel'
+        required: true
+        default: 'earth_defconfig'
+        type: string
+      anykernel_repo:
+        description: 'Repo AnyKernel3 untuk earth'
+        required: true
+        default: 'https://github.com/user25-dev/AnyKernel3.git'
+        type: string
+      force_fresh:
+        description: 'Hapus cache workspace sebelum build'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM_REPO: LineageOS/android_kernel_xiaomi_earth
+  BASE_BRANCH: lineage-23.2
+  REF_BRANCH: lineage-24.0
+  TARGET: cip137-st21
+  DEFCONFIG: ${{ inputs.defconfig || 'earth_defconfig' }}
+  ANYKERNEL_REPO: ${{ inputs.anykernel_repo || 'https://github.com/user25-dev/AnyKernel3.git' }}
+  FORCE_FRESH: ${{ inputs.force_fresh || true }}
+  KERNEL_DIR: ${{ github.workspace }}/kernel
+  WORK_DIR: ${{ github.workspace }}/cip-work
+  OUT_DIR: ${{ github.workspace }}/out
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout skrip otomasi
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Pasang toolchain build
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            git ca-certificates curl bc flex bison libssl-dev libelf-dev \
+            libncurses-dev xz-utils zip build-essential \
+            gcc-aarch64-linux-gnu device-tree-compiler ccache
+          aarch64-linux-gnu-gcc --version | head -1
+
+      - name: Siapkan kernel + terapkan patch CIP 137
+        id: patch
+        run: |
+          set -euo pipefail
+          if [[ "${FORCE_FRESH}" == "true" ]]; then
+            rm -rf "${KERNEL_DIR}" "${WORK_DIR}" "${OUT_DIR}"
+          fi
+          mkdir -p "${WORK_DIR}"
+
+          bash scripts/cip-upgrade.sh init
+          bash scripts/cip-upgrade.sh detect | tee "${WORK_DIR}/detect.env"
+          while IFS='=' read -r key value; do
+            [[ -z "${key}" ]] && continue
+            echo "${key}=${value}" >> "$GITHUB_ENV"
+          done < "${WORK_DIR}/detect.env"
+
+          bash scripts/cip-upgrade.sh apply 2>&1 | tee "${WORK_DIR}/apply.log"
+          grep -E '^(APPLY_STATUS|FILE_COUNT|APPLIED_CLEAN|CONFLICT_COUNT|UNRESOLVED_COUNT|SKIPPED_COUNT|RESULT)=' \
+            "${WORK_DIR}/apply.log" >> "$GITHUB_ENV" || true
+
+          echo "localversion-cip : $(cat "${KERNEL_DIR}/localversion-cip")"
+          echo "localversion-st  : $(cat "${KERNEL_DIR}/localversion-st")"
+
+      - name: Build kernel (Image.gz-dtb)
+        id: kernel
+        run: |
+          set -euo pipefail
+          mkdir -p "${OUT_DIR}"
+          make -C "${KERNEL_DIR}" O="${OUT_DIR}" ARCH=arm64 \
+            CROSS_COMPILE=aarch64-linux-gnu- "${DEFCONFIG}"
+          make -C "${KERNEL_DIR}" O="${OUT_DIR}" ARCH=arm64 \
+            CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" Image.gz-dtb 2>&1 \
+            | tee "${WORK_DIR}/build.log"
+
+          test -f "${OUT_DIR}/arch/arm64/boot/Image.gz-dtb"
+          ls -lh "${OUT_DIR}/arch/arm64/boot/Image.gz-dtb"
+
+      - name: Kemas AnyKernel3 (zip flashable)
+        id: package
+        run: |
+          set -euo pipefail
+          rm -rf "${WORK_DIR}/anykernel"
+          git clone --depth=1 "${ANYKERNEL_REPO}" "${WORK_DIR}/anykernel"
+          cp "${OUT_DIR}/arch/arm64/boot/Image.gz-dtb" "${WORK_DIR}/anykernel/"
+          cp "${KERNEL_DIR}/localversion-cip" "${WORK_DIR}/anykernel/"
+          cp "${KERNEL_DIR}/localversion-st"  "${WORK_DIR}/anykernel/"
+
+          cd "${WORK_DIR}/anykernel"
+          zip -r9 "${GITHUB_WORKSPACE}/Kernel-CIP137-earth.zip" . \
+            -x '*.git*' '.gitignore' 'README.md' >/dev/null
+          ls -lh "${GITHUB_WORKSPACE}/Kernel-CIP137-earth.zip"
+          echo "ZIP_READY=${GITHUB_WORKSPACE}/Kernel-CIP137-earth.zip" >> "$GITHUB_ENV"
+
+      - name: Upload kernel flashable
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-cip137-earth
+          path: |
+            Kernel-CIP137-earth.zip
+            out/arch/arm64/boot/Image.gz-dtb
+            cip-work/build.log
+            cip-work/apply.log
+            cip-work/detect.env
+            kernel/docs/cip-upgrade-report.md
+            kernel/CONFLICTS.md
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Ringkasan
+        if: always()
+        run: |
+          {
+            echo "## Build kernel CIP 137 — earth"
+            echo ""
+            echo "| Item | Nilai |"
+            echo "|---|---|"
+            echo "| Defconfig | \`${DEFCONFIG}\` |"
+            echo "| Versi | \`$(cat "${KERNEL_DIR}/localversion-cip" 2>/dev/null || echo '?')$(cat "${KERNEL_DIR}/localversion-st" 2>/dev/null || echo '?')\` |"
+            echo "| Apply | ${APPLY_STATUS:-?}: ${APPLIED_CLEAN:-?}/${FILE_COUNT:-?} bersih, unresolved ${UNRESOLVED_COUNT:-?} |"
+            echo "| Hasil | ${ZIP_READY:-tidak dibuat} |"
+            echo ""
+            echo "### Cara pakai"
+            echo ""
+            echo "1. Download artefak **kernel-cip137-earth**."
+            echo "2. Ekstrak, ambil \`Kernel-CIP137-earth.zip\`."
+            echo "3. Flash lewat recovery (OrangeFox/TWRP) → Install → pilih zip → reboot."
+            echo ""
+            echo "> 25 file konflik sengaja memakai kode vendor. Kernel tetap buildable."
+            echo "> Rincian ada di \`CONFLICTS.md\` di dalam artefak."
+          } >> "$GITHUB_STEP_SUMMARY"
