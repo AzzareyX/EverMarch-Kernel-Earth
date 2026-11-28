@@ -80,7 +80,7 @@ jobs:
 
           # Resolve semua konflik memakai referensi lineage-24.0 + fix error build.
           bash scripts/cip-fixes.sh 2>&1 | tee "${WORK_DIR}/fixes.log"
-          grep -E '^(FIX_PATCHED|FIX_MERGED|FIX_SKIPPED|RESULT)=' \
+          grep -E '^(FIX_PATCHED|FIX_MERGED|FIX_SKIPPED|FIX_RESTORED|RESULT)=' \
             "${WORK_DIR}/fixes.log" >> "$GITHUB_ENV" || true
 
           echo "localversion-cip : $(cat "${KERNEL_DIR}/localversion-cip")"
@@ -90,12 +90,14 @@ jobs:
         id: kernel
         run: |
           set -euo pipefail
-          mkdir -p "${OUT_DIR}"
+          mkdir -p "${OUT_DIR}" "${WORK_DIR}"
+          : > "${WORK_DIR}/build.log"
           make -C "${KERNEL_DIR}" O="${OUT_DIR}" ARCH=arm64 \
-            CROSS_COMPILE=aarch64-linux-gnu- "${DEFCONFIG}"
+            CROSS_COMPILE=aarch64-linux-gnu- "${DEFCONFIG}" 2>&1 \
+            | tee -a "${WORK_DIR}/build.log"
           make -C "${KERNEL_DIR}" O="${OUT_DIR}" ARCH=arm64 \
             CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" Image.gz-dtb 2>&1 \
-            | tee "${WORK_DIR}/build.log"
+            | tee -a "${WORK_DIR}/build.log"
 
           test -f "${OUT_DIR}/arch/arm64/boot/Image.gz-dtb"
           ls -lh "${OUT_DIR}/arch/arm64/boot/Image.gz-dtb"
@@ -116,6 +118,27 @@ jobs:
           ls -lh "${GITHUB_WORKSPACE}/Kernel-CIP137-earth.zip"
           echo "ZIP_READY=${GITHUB_WORKSPACE}/Kernel-CIP137-earth.zip" >> "$GITHUB_ENV"
 
+      - name: Kumpulkan diagnosa saat gagal
+        if: failure()
+        run: |
+          {
+            echo "BUILD GAGAL — run ${GITHUB_RUN_ID}"
+            echo "commit ${GITHUB_SHA}"
+            echo ""
+            echo "=== detect.env ==="
+            cat "${WORK_DIR}/detect.env" 2>/dev/null || true
+            echo ""
+            echo "=== apply.log (tail) ==="
+            tail -n 80 "${WORK_DIR}/apply.log" 2>/dev/null || true
+            echo ""
+            echo "=== fixes.log ==="
+            cat "${WORK_DIR}/fixes.log" 2>/dev/null || true
+            echo ""
+            echo "=== build.log (tail 200) ==="
+            tail -n 200 "${WORK_DIR}/build.log" 2>/dev/null || true
+          } > "${WORK_DIR}/FAILURE.txt"
+          cat "${WORK_DIR}/FAILURE.txt" | tail -n 60
+
       - name: Upload kernel flashable
         if: always()
         uses: actions/upload-artifact@v4
@@ -124,10 +147,8 @@ jobs:
           path: |
             Kernel-CIP137-earth.zip
             out/arch/arm64/boot/Image.gz-dtb
-            cip-work/build.log
-            cip-work/apply.log
-            cip-work/fixes.log
-            cip-work/detect.env
+            out/.config
+            cip-work/**
             kernel/docs/cip-upgrade-report.md
             kernel/CONFLICTS.md
           if-no-files-found: ignore
@@ -144,7 +165,7 @@ jobs:
             echo "| Defconfig | \`${DEFCONFIG}\` |"
             echo "| Versi | \`$(cat "${KERNEL_DIR}/localversion-cip" 2>/dev/null || echo '?')$(cat "${KERNEL_DIR}/localversion-st" 2>/dev/null || echo '?')\` |"
             echo "| Apply | ${APPLY_STATUS:-?}: ${APPLIED_CLEAN:-?}/${FILE_COUNT:-?} bersih, konflik ${CONFLICT_COUNT:-?} |"
-            echo "| Resolve | patch ${FIX_PATCHED:-?}, 3-way lineage-24.0 ${FIX_MERGED:-?}, skip ${FIX_SKIPPED:-?} |"
+            echo "| Resolve | patch ${FIX_PATCHED:-?}, 3-way lineage-24.0 ${FIX_MERGED:-?}, skip ${FIX_SKIPPED:-?}, file baru ${FIX_RESTORED:-?} |"
             echo "| Hasil | ${ZIP_READY:-tidak dibuat} |"
             echo ""
             echo "### Cara pakai"
@@ -153,6 +174,7 @@ jobs:
             echo "2. Ekstrak, ambil \`Kernel-CIP137-earth.zip\`."
             echo "3. Flash lewat recovery (OrangeFox/TWRP) → Install → pilih zip → reboot."
             echo ""
-            echo "> 25 file konflik sengaja memakai kode vendor. Kernel tetap buildable."
-            echo "> Rincian ada di \`CONFLICTS.md\` di dalam artefak."
+            echo "> 25 file konflik sudah di-resolve otomatis memakai referensi lineage-24.0."
+            echo "> Rincian ada di \`CONFLICTS.md\` dan \`fixes.log\` di dalam artefak."
+            echo "> Kalau job gagal, baca \`cip-work/FAILURE.txt\` di artefak yang sama."
           } >> "$GITHUB_STEP_SUMMARY"
