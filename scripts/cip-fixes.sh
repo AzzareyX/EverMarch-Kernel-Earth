@@ -114,6 +114,53 @@ done
 # mm/kasan/kasan_init.c sengaja tidak dibuat: vendor sudah memakai
 # mm/kasan/init.c dan arch/*/mm/kasan_init.c, jadi tidak ada yang mengacu.
 
+# ------------------------------------------------------ BPF: gaya vendor --
+# 3-way lineage-24.0 mengganti kernel/bpf/core.c dengan versi yang meletakkan
+# `stats`/`active` di struct bpf_prog. Header vendor (lineage-23.2) masih
+# meletakkannya di struct bpf_prog_aux -> core.c tidak bisa dikompilasi.
+# Kembalikan ke vendor lalu tanam ulang hunk CIP owner_attach_type dengan gaya
+# struktur vendor (`struct bpf_array_aux.owner`).
+for f in kernel/bpf/core.c include/linux/bpf.h; do
+  git show "${base_commit}:${f}" > "$f"
+done
+python3 - "$PWD/include/linux/bpf.h" "$PWD/kernel/bpf/core.c" <<'PY'
+import sys
+
+h, c = sys.argv[1], sys.argv[2]
+
+s = open(h, encoding='utf-8', errors='surrogateescape').read()
+old = "\t\tspinlock_t lock;\n\t\tenum bpf_prog_type type;\n\t\tbool jited;\n\t} owner;"
+new = "\t\tspinlock_t lock;\n\t\tenum bpf_prog_type type;\n\t\tbool jited;\n\t\tenum bpf_attach_type attach_type;\n\t} owner;"
+if old in s:
+    s = s.replace(old, new, 1)
+    open(h, 'w', encoding='utf-8', errors='surrogateescape').write(s)
+    print('[fix] include/linux/bpf.h: owner.attach_type ditambahkan')
+else:
+    print('[fix!] pola owner bpf.h tidak ditemukan', file=sys.stderr)
+
+s = open(c, encoding='utf-8', errors='surrogateescape').read()
+old = ("\t\tarray->aux->owner.type  = fp->type;\n"
+       "\t\tarray->aux->owner.jited = fp->jited;\n"
+       "\t\tret = true;\n"
+       "\t} else {\n"
+       "\t\tret = array->aux->owner.type  == fp->type &&\n"
+       "\t\t      array->aux->owner.jited == fp->jited;")
+new = ("\t\tarray->aux->owner.type  = fp->type;\n"
+       "\t\tarray->aux->owner.jited = fp->jited;\n"
+       "\t\tarray->aux->owner.attach_type = fp->expected_attach_type;\n"
+       "\t\tret = true;\n"
+       "\t} else {\n"
+       "\t\tret = array->aux->owner.type  == fp->type &&\n"
+       "\t\t      array->aux->owner.jited == fp->jited &&\n"
+       "\t\t      array->aux->owner.attach_type == fp->expected_attach_type;")
+if old in s:
+    s = s.replace(old, new, 1)
+    open(c, 'w', encoding='utf-8', errors='surrogateescape').write(s)
+    print('[fix] kernel/bpf/core.c: owner.attach_type dipakai (gaya vendor)')
+else:
+    print('[fix!] pola bpf_prog_array_compatible tidak ditemukan', file=sys.stderr)
+PY
+
 # ---------------------------------------------------------------- fixed bugs --
 # to_ratio: sched.h sudah u64 -> definisi harus ikut (diverifikasi di lineage-24.0).
 if grep -q '^unsigned long to_ratio(u64 period, u64 runtime)' kernel/sched/core.c 2>/dev/null; then
@@ -155,4 +202,5 @@ status "FIX_PATCHED=${patched}"
 status "FIX_MERGED=${merged}"
 status "FIX_SKIPPED=${skipped}"
 status "FIX_RESTORED=${restored}"
+status "FIX_BPF=1"
 status "RESULT=fixed"
