@@ -108,9 +108,20 @@ read_lv() {
 # ------------------------------------------------------------------ init ----
 cmd_init() {
   mkdir -p "$WORK_DIR"
+
+  # Partial clone (--filter=blob:none) membuat sebagian blob hanya ada di
+  # remote (promisor). Saat push, pack bisa kehilangan objek itu dan GitHub
+  # menolak dengan "did not receive expected object / index-pack failed".
+  # Karena itu semua fetch di sini SENGAJA tanpa --filter.
+  if [[ -d "${KERNEL_DIR}/.git" ]] && \
+     git -C "$KERNEL_DIR" config --get extensions.partialClone >/dev/null 2>&1; then
+    warn "clone partial terdeteksi — di-clone ulang penuh sebelum lanjut"
+    rm -rf "$KERNEL_DIR"
+  fi
+
   if [[ ! -d "${KERNEL_DIR}/.git" ]]; then
     log "clone ${UPSTREAM_REPO} (branch ${BASE_BRANCH}) ..."
-    git clone --depth=1 --branch "$BASE_BRANCH" \
+    git clone --depth=1 --no-filter --branch "$BASE_BRANCH" \
       "https://github.com/${UPSTREAM_REPO}.git" "$KERNEL_DIR"
   else
     log "memakai clone existing di ${KERNEL_DIR}"
@@ -122,7 +133,7 @@ cmd_init() {
   git -C "$KERNEL_DIR" config advice.detachedHead false
 
   log "fetch branch referensi ${REF_BRANCH} ..."
-  git -C "$KERNEL_DIR" fetch --depth=1 --filter=blob:none \
+  git -C "$KERNEL_DIR" fetch --depth=1 --no-filter \
     origin "+refs/heads/${REF_BRANCH}:refs/remotes/origin/${REF_BRANCH}"
 
   if ! git -C "$KERNEL_DIR" remote get-url cip >/dev/null 2>&1; then
@@ -171,7 +182,7 @@ cmd_detect() {
   TO_TAG="v${KVER_MAJOR}.${KVER_MINOR}.${sub}-cip${CIP_TARGET}"
 
   log "fetch tag ${FROM_TAG} dan ${TO_TAG} ..."
-  git -C "$KERNEL_DIR" fetch --depth=1 --filter=blob:none cip \
+  git -C "$KERNEL_DIR" fetch --depth=1 --no-filter cip \
     "refs/tags/${FROM_TAG}:refs/tags/${FROM_TAG}" \
     "refs/tags/${TO_TAG}:refs/tags/${TO_TAG}"
 
