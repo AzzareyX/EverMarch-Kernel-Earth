@@ -16,6 +16,7 @@ set -uo pipefail
   echo "cip_tag    = ${CIP_TAG:-v4.19.325-cip137}"
   echo "st_tag     = ${ST_TAG:-v4.19-st21}"
   echo "bakasu_ref = ${BAKASU_REF:-99ff0a27ca5477180da6d70e7387b91b0a9aa5b7}"
+  echo "reference_ref = ${REFERENCE_REF:-lineage-24.0}"
   echo "force_take_theirs = ${FORCE_TAKE_THEIRS:-0}"
 
   echo
@@ -55,6 +56,10 @@ set -uo pipefail
   echo
   echo "=== diagnosis/auto-fixed.txt ==="
   cat diagnosis/auto-fixed.txt 2>/dev/null || echo "(tidak ada)"
+
+  echo
+  echo "=== diagnosis/reference-resolved.txt ==="
+  cat diagnosis/reference-resolved.txt 2>/dev/null || echo "(tidak ada resolusi dari referensi)"
 
   echo
   echo "=== perlu fix manual ==="
