@@ -1661,13 +1661,13 @@ index 650fc7e0f..07cc7c1a4 100644
  
 +#ifdef CONFIG_KSU
 +extern struct static_key_true ksu_is_init_rc_hook_enabled;
-+extern __attribute__((cold)) int ksu_handle_sys_read(unsigned int fd);
++extern __attribute__((cold)) int ksu_handle_sys_read(unsigned int fd, char __user **buf_ptr, size_t *count_ptr);
 +#endif
  SYSCALL_DEFINE3(read, unsigned int, fd, char __user *, buf, size_t, count)
  {
 +#ifdef CONFIG_KSU
 +	if (static_branch_unlikely(&ksu_is_init_rc_hook_enabled))
-+		ksu_handle_sys_read(fd);
++		ksu_handle_sys_read(fd, &buf, &count);
 +#endif
  	return ksys_read(fd, buf, count);
  }
@@ -5725,14 +5725,7 @@ index 353fa0ec8..6457d02f0 100644
 diff --git a/KernelSU/kernel/runtime/ksud_integration.c b/KernelSU/kernel/runtime/ksud_integration.c
 --- a/KernelSU/kernel/runtime/ksud_integration.c
 +++ b/KernelSU/kernel/runtime/ksud_integration.c
-@@ -58,4 +58,6 @@
-     "on post-fs-data\n"
-     "	start logd\n"
-+    // Stage modules updated by the manager before ksud processes them.
-+    "	exec u:r:" KERNEL_SU_DOMAIN ":s0 root -- /system/bin/sh -c 'for m in /data/adb/modules_update/*; do [ -d $m ] || continue; n=${m##*/}; d=/data/adb/modules/$n; dis=0; rem=0; [ -f $d/disable ] && dis=1; [ -f $d/remove ] && rem=1; rm -rf $d; cp -a $m $d; [ $dis = 1 ] && : > $d/disable; [ $rem = 1 ] && : > $d/remove; done'\n"
-     // We should wait for the post-fs-data finish
-     "	exec u:r:" KERNEL_SU_DOMAIN ":s0 root -- " KSUD_PATH " post-fs-data\n"
-@@ -70,6 +72,7 @@
+@@ -70,6 +70,7 @@
      "\n"
  
      "on property:sys.boot_completed=1\n"
@@ -5740,3 +5733,68 @@ diff --git a/KernelSU/kernel/runtime/ksud_integration.c b/KernelSU/kernel/runtim
      "	exec u:r:" KERNEL_SU_DOMAIN ":s0 root -- " KSUD_PATH " boot-completed\n"
      "\n"
  
+@@ -445,8 +446,9 @@
+ 
+ // https://cs.android.com/android/platform/superproject/main/+/main:system/core/init/parser.cpp;l=144;drc=61197364367c9e404c7da6900658f1b16c42d0da
+ // https://cs.android.com/android/platform/superproject/main/+/main:system/libbase/file.cpp;l=241-243;drc=61197364367c9e404c7da6900658f1b16c42d0da
+-// The system will read init.rc file until EOF, whenever read() returns 0,
+-// so we begin append ksu rc when we meet EOF.
++// The system reads init.rc until EOF. We append as soon as the original read
++// leaves spare room in the destination buffer (short read / EOF), which also
++// covers the single whole-file read() enabled by our spoofed st_size.
+ 
+ static ssize_t read_proxy(struct file *file, char __user *buf, size_t count, loff_t *pos)
+ {
+@@ -458,13 +460,21 @@
+         goto append_module_rc;
+ 
+     ret = orig_read(file, buf, count, pos);
+-    if (ret != 0) {
++    if (ret < 0)
+         return ret;
+-    }
+-    if (ksu_rc_pos >= ksu_rc_len && module_rc_pos >= module_rc_len) {
++
++    /*
++     * Init can issue a single read() for the whole init.rc because we spoof
++     * st_size in vfs_fstat(). In that case orig_read() returns the real file
++     * size instead of 0, and the old "ret != 0" check silently skipped the
++     * injection. A short read leaves room in the user buffer => append now.
++     */
++    if ((size_t)ret >= count)
+         return ret;
+-    }
+-    pr_info("read_proxy: orig read finished, start append rc\n");
++
++    if (ksu_rc_pos >= ksu_rc_len && module_rc_pos >= module_rc_len)
++        return ret;
++    pr_info("read_proxy: orig read finished (ret=%zd), start append rc\n", ret);
+ 
+ append_ksu_rc:
+     if (ksu_rc_pos < ksu_rc_len) {
+@@ -515,13 +525,20 @@
+         goto append_module_rc;
+ 
+     ret = orig_read_iter(iocb, to);
+-    if (ret != 0) {
++    if (ret < 0)
+         return ret;
+-    }
+-    if (ksu_rc_pos >= ksu_rc_len && module_rc_pos >= module_rc_len) {
++
++    /*
++     * Same EOF condition as read_proxy(): append as soon as the iov_iter has
++     * spare capacity. When init reads init.rc in one call, orig_read_iter()
++     * returns the real file size rather than 0 and the old check skipped us.
++     */
++    if (!iov_iter_count(to))
+         return ret;
+-    }
+-    pr_info("read_iter_proxy: orig read finished, start append rc\n");
++
++    if (ksu_rc_pos >= ksu_rc_len && module_rc_pos >= module_rc_len)
++        return ret;
++    pr_info("read_iter_proxy: orig read finished (ret=%zd), start append rc\n", ret);
+ 
+ append_ksu_rc:
+     if (ksu_rc_pos < ksu_rc_len) {
