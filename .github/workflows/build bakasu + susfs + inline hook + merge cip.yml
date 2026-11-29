@@ -1,1 +1,279 @@
+name: Build BakaSU + SUSFS Kernel (earth)
 
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_ref:
+        description: "LineageOS kernel branch/tag"
+        required: true
+        default: "lineage-23.2"
+      bakasu_ref:
+        description: "BakaSU branch/tag/commit (pinned for this patch set)"
+        required: true
+        default: "99ff0a27ca5477180da6d70e7387b91b0a9aa5b7"
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+
+    env:
+      ARCH: arm64
+      SUBARCH: arm64
+      KBUILD_BUILD_USER: bakasu
+      KBUILD_BUILD_HOST: github-actions
+      MAKE_ARGS: "O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump READELF=llvm-readelf STRIP=llvm-strip CROSS_COMPILE=aarch64-linux-gnu-"
+      KERNEL_REF: ${{ github.event.inputs.kernel_ref || 'lineage-23.2' }}
+      CIP_TAG: v4.19.325-cip137
+      ST_TAG: v4.19-st21
+      BAKASU_REF: ${{ github.event.inputs.bakasu_ref || '99ff0a27ca5477180da6d70e7387b91b0a9aa5b7' }}
+      REFERENCE_REF: lineage-24.0
+
+    steps:
+      - name: Checkout build repo
+        uses: actions/checkout@v4
+
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          repository: LineageOS/android_kernel_xiaomi_earth
+          ref: ${{ github.event.inputs.kernel_ref || 'lineage-23.2' }}
+          path: kernel
+          # Perlu history lengkap: tag CIP/ST di-fetch dan merge commit dibuat.
+          fetch-depth: 0
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang-17 lld-17 llvm-17 gcc-aarch64-linux-gnu \
+            bc flex bison make libssl-dev libelf-dev libyaml-dev \
+            device-tree-compiler zip unzip python3 git curl cpio
+
+      - name: Siapkan direktori log diagnosa
+        run: |
+          mkdir -p logs diagnosis
+          sha256sum patches/*.patch | tee diagnosis/patch-sha256.txt
+
+      - name: Fetch tag CIP + ST + referensi lineage-24.0
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          git config user.email "build@github-actions"
+          git config user.name "GitHub Actions"
+
+          git remote add cip https://gitlab.com/cip-project/cip-kernel/linux-cip.git
+          git fetch --no-tags cip \
+            "refs/tags/${CIP_TAG}:refs/tags/cip-target" \
+            "refs/tags/${ST_TAG}:refs/tags/st-target"
+
+          # lineage-24.0 (cip136/st20) dipakai sebagai referensi resolusi konflik.
+          git fetch --no-tags origin \
+            "refs/heads/${REFERENCE_REF}:refs/remotes/origin/${REFERENCE_REF}"
+
+          {
+            echo "Sebelum merge:"
+            echo -n "localversion-cip = "; cat localversion-cip 2>/dev/null || true
+            echo -n "localversion-st  = "; cat localversion-st 2>/dev/null || true
+            echo "CIP target = $(git rev-parse 'cip-target^{}')"
+            echo "ST target  = $(git rev-parse 'st-target^{}')"
+            echo "REFERENSI  = ${REFERENCE_REF} ($(git rev-parse "origin/${REFERENCE_REF}"))"
+            echo -n "ref localversion-cip = "; git show "origin/${REFERENCE_REF}:localversion-cip" 2>/dev/null || true
+            echo -n "ref localversion-st  = "; git show "origin/${REFERENCE_REF}:localversion-st" 2>/dev/null || true
+          } | tee ../logs/00-env.txt
+
+      - name: Merge CIP 4.19 (cip137/st21) + resolusi lineage-24.0
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          bash ../scripts/auto-merge-cip.sh \
+            'cip-target^{}' 'st-target^{}' ../diagnosis ../logs \
+            "origin/${REFERENCE_REF}" 2>&1 \
+            | tee ../logs/01-merge.txt
+
+      - name: Integrate BakaSU + SUSFS
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+
+          BAKASU_REF="${{ github.event.inputs.bakasu_ref || '99ff0a27ca5477180da6d70e7387b91b0a9aa5b7' }}"
+
+          # BakaSU setup: clone driver, symlink drivers/kernelsu, update
+          # drivers/Makefile and drivers/Kconfig.
+          curl -fLSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/${BAKASU_REF}/kernel/setup.sh" \
+            | bash -s "$BAKASU_REF" 2>&1 \
+            | tee ../logs/02-bakasu-setup.txt
+
+          # SUSFS v2.4.0 core backport for Linux 4.19, plus the SUSFS
+          # inline-hook integration required by BakaSU.
+          # Patch tidak diubah; --3way hanya dipakai bila konteks bergeser
+          # setelah merge CIP.
+          if ! git apply --whitespace=nowarn ../patches/bakasu-susfs-earth-4.19.patch \
+              2>&1 | tee ../logs/03-patch-bakasu.txt; then
+            echo "auto-fix: git apply biasa gagal, mencoba --3way" \
+              | tee -a ../logs/03-patch-bakasu.txt
+            if ! git apply --3way --whitespace=nowarn ../patches/bakasu-susfs-earth-4.19.patch \
+                2>&1 | tee -a ../logs/03-patch-bakasu.txt; then
+              echo "PERLU FIX MANUAL: patch BakaSU/SUSFS tidak bisa diterapkan setelah merge CIP." \
+                | tee -a ../diagnosis/perlu-fix-manual.log
+              exit 1
+            fi
+          fi
+
+          # Fix build warnings from the upstream earth tree (duplicate
+          # defconfig symbols, unmet Kconfig dependencies, unused
+          # variables/functions, macro redefinitions, DTC reg_format /
+          # gpios / interrupts warnings, oversized stack frames in the
+          # touchscreen selftest paths, and MTK Makefile debug prints).
+          if ! git apply --whitespace=nowarn ../patches/fix-build-warnings.patch \
+              2>&1 | tee ../logs/04-patch-warnings.txt; then
+            echo "auto-fix: git apply biasa gagal, mencoba --3way" \
+              | tee -a ../logs/04-patch-warnings.txt
+            if ! git apply --3way --whitespace=nowarn ../patches/fix-build-warnings.patch \
+                2>&1 | tee -a ../logs/04-patch-warnings.txt; then
+              echo "PERLU FIX MANUAL: patch fix-build-warnings tidak bisa diterapkan setelah merge CIP." \
+                | tee -a ../diagnosis/perlu-fix-manual.log
+              exit 1
+            fi
+          fi
+
+          UNMERGED="$(git diff --name-only --diff-filter=U || true)"
+          if [ -n "$UNMERGED" ]; then
+            {
+              echo "PERLU FIX MANUAL: konflik saat apply patch BakaSU/SUSFS:"
+              printf '%s\n' "$UNMERGED" | sed 's/^/  - /'
+            } | tee -a ../diagnosis/perlu-fix-manual.log
+            exit 1
+          fi
+
+          REJ="$(find . -name '*.rej' -not -path './out/*' -print | head -20 || true)"
+          if [ -n "$REJ" ]; then
+            {
+              echo "PERLU FIX MANUAL: file .rej setelah patch:"
+              printf '%s\n' "$REJ" | sed 's/^/  - /'
+            } | tee -a ../diagnosis/perlu-fix-manual.log
+            exit 1
+          fi
+
+      - name: Configure kernel
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          export PATH="/usr/lib/llvm-17/bin:$PATH"
+
+          {
+          make $MAKE_ARGS earth_defconfig
+
+          # The BakaSU/SUSFS options are applied here instead of inside the
+          # source patch, so the patch does not depend on the exact tail of
+          # earth_defconfig between LineageOS branches.
+          # KSU_SUSFS lives inside the "KernelSU Hooking Method" choice
+          # (default: KSU_TRACEPOINT_HOOK). Enabling it without first
+          # disabling the other choice members makes kconfig warn with
+          # "override: KSU_SUSFS changes choice state", so disable them
+          # explicitly first.
+          ./scripts/config --file out/.config \
+            -d KSU_TRACEPOINT_HOOK \
+            -d KSU_MANUAL_HOOK \
+            -e KSU \
+            -e KSU_SUSFS \
+            -e KSU_SUSFS_SUS_PATH \
+            -e KSU_SUSFS_SUS_MOUNT \
+            -e KSU_SUSFS_SUS_KSTAT \
+            -e KSU_SUSFS_SPOOF_UNAME \
+            -e KSU_SUSFS_ENABLE_LOG \
+            -e KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
+            -e KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
+            -e KSU_SUSFS_OPEN_REDIRECT \
+            -e KSU_SUSFS_SUS_MAP \
+            -e KSU_SUSFS_PRIORITY_UID_FILTER \
+            -e KALLSYMS \
+            -e KALLSYMS_ALL
+
+          make $MAKE_ARGS olddefconfig
+
+          # Fail early if the BakaSU/SUSFS Kconfig settings were not picked up.
+          grep -q '^CONFIG_KSU=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS_SUS_PATH=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS_SUS_MOUNT=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS_SUS_KSTAT=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS_SPOOF_UNAME=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS_ENABLE_LOG=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS_OPEN_REDIRECT=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS_SUS_MAP=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y$' out/.config
+          grep -q '^CONFIG_KALLSYMS_ALL=y$' out/.config
+
+          echo "BakaSU + SUSFS configuration:"
+          grep -E '^(CONFIG_KSU|CONFIG_KSU_SUSFS|CONFIG_KALLSYMS_ALL|CONFIG_THREAD_INFO_IN_TASK)' out/.config | sort
+          } 2>&1 | tee ../logs/05-config.txt
+
+      - name: Build kernel
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          export PATH="/usr/lib/llvm-17/bin:$PATH"
+
+          # Some LineageOS trees ship a prebuilt tools/build/cpio for the
+          # builder's architecture. Use the host cpio from apt instead.
+          # Some LineageOS branches no longer ship this file, so only
+          # replace it when it exists.
+          if [ -e tools/build/cpio ]; then
+            cp /usr/bin/cpio tools/build/cpio
+            chmod +x tools/build/cpio
+          fi
+
+          make -j"$(nproc)" $MAKE_ARGS Image.gz-dtb 2>&1 \
+            | tee ../logs/06-build.txt
+
+      - name: Kumpulkan log menjadi log.txt
+        if: always()
+        run: bash scripts/collect-logs.sh
+
+      - name: Upload log diagnosa (selalu, termasuk saat gagal)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: diagnosis-logs-${{ github.run_number }}
+          path: |
+            log.txt
+            logs/**
+            diagnosis/**
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Package AnyKernel3 zip
+        run: |
+          set -euo pipefail
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
+          cp kernel/out/arch/arm64/boot/Image.gz-dtb AnyKernel3/
+          cp anykernel/anykernel.sh AnyKernel3/anykernel.sh
+
+          cd AnyKernel3
+          zip -r9 "../BakaSU-SUSFS-Earth-${GITHUB_RUN_NUMBER}.zip" . \
+            -x '*.git*' 'README.md'
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BakaSU-SUSFS-Earth-${{ github.run_number }}
+          path: BakaSU-SUSFS-Earth-${{ github.run_number }}.zip
+          if-no-files-found: error
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: BakaSU + SUSFS Earth ${{ github.ref_name }}
+          files: BakaSU-SUSFS-Earth-${{ github.run_number }}.zip
+          generate_release_notes: true
