@@ -1,118 +1,17 @@
 --- a/drivers/misc/mediatek/connectivity/wlan/core/gen4m/os/linux/hif/axi/axi.c
 +++ b/drivers/misc/mediatek/connectivity/wlan/core/gen4m/os/linux/hif/axi/axi.c
-@@ -452,15 +452,13 @@
+@@ -451,6 +451,14 @@
+ 	if (ret)
  		goto exit;
  	ret = of_reserved_mem_device_init(&pdev->dev);
++	/*
++	 * of_platform_device_create_pdata() already assigns memory-region 0
++	 * when the platform device is created, so the region may already be
++	 * attached to this device. -EBUSY only means dev->dma_mem is set, so
++	 * keep using the pool that is already there.
++	 */
++	if (ret == -EBUSY)
++		ret = 0;
  	if (ret) {
--		DBGLOG(INIT, ERROR, "of_reserved_mem_device_init failed(%d).\n",
--				ret);
-+		pr_info("[WLAN-FIX] of_reserved_mem_device_init failed(%d)\n", ret);
- 		goto exit;
- 	}
- #else
- 	ret = of_dma_configure(&pdev->dev, pdev->dev.of_node, true);
- 	if (ret) {
--		DBGLOG(INIT, ERROR, "of_dma_configure failed(%d).\n",
--				ret);
-+		pr_info("[WLAN-FIX] of_dma_configure failed(%d)\n", ret);
- 		goto exit;
- 	}
- #endif
-@@ -468,8 +466,7 @@
- 	dma_mask = DMA_BIT_MASK(prChipInfo->bus_info->u4DmaMask);
- 	ret = dma_set_mask_and_coherent(&pdev->dev, dma_mask);
- 	if (ret) {
--		DBGLOG(INIT, ERROR, "dma_set_mask_and_coherent failed(%d)\n",
--			ret);
-+		pr_info("[WLAN-FIX] dma_set_mask_and_coherent failed(%d)\n", ret);
- 		goto exit;
- 	}
- 
-@@ -497,7 +494,6 @@
- 		of_node_put(node);
- 		return false;
- 	}
--	of_node_put(node);
- 
- 	g_u8CsrOffset = (u64)res.start;
- 	g_u4CsrSize = resource_size(&res);
-@@ -510,8 +506,15 @@
- 	prChipInfo = prDriverData->chip_info;
- 
- 	if (CSRBaseAddress) {
--		DBGLOG(INIT, ERROR, "CSRBaseAddress not iounmap!\n");
--		return false;
-+		/* A previous failed probe can leave the mapping behind. Reuse it
-+		 * instead of silently returning false: bailing here leaves
-+		 * mtk_wcn_wlan_probe == NULL and the WiFi HAL fails with EIO.
-+		 */
-+		pr_info("[WLAN-FIX] reuse CSRBaseAddress\n");
-+#ifdef CONFIG_OF
-+		of_node_put(node);
-+#endif
-+		return true;
- 	}
- 
- 	request_mem_region(g_u8CsrOffset, g_u4CsrSize, axi_name(pdev));
-@@ -519,17 +522,22 @@
- 	/* map physical address to virtual address for accessing register */
- #ifdef CONFIG_OF
- 	CSRBaseAddress = of_iomap(node, 0);
-+	if (!CSRBaseAddress)
-+		CSRBaseAddress = ioremap(g_u8CsrOffset, g_u4CsrSize);
-+	of_node_put(node);
- #else
- 	CSRBaseAddress = ioremap(g_u8CsrOffset, g_u4CsrSize);
- #endif
- 
- 	if (!CSRBaseAddress) {
--		DBGLOG(INIT, INFO,
--			"ioremap failed for device %s, region 0x%X @ 0x%lX\n",
--			axi_name(pdev), g_u4CsrSize, g_u8CsrOffset);
-+		pr_info("[WLAN-FIX] ioremap failed for %s, region 0x%X @ 0x%llX\n",
-+			axi_name(pdev), g_u4CsrSize,
-+			(unsigned long long)g_u8CsrOffset);
- 		release_mem_region(g_u8CsrOffset, g_u4CsrSize);
- 		return false;
- 	}
-+	pr_info("[WLAN-FIX] ioremap OK, region 0x%X @ 0x%llX\n",
-+		g_u4CsrSize, (unsigned long long)g_u8CsrOffset);
- 
- 	prChipInfo->CSRBaseAddress = CSRBaseAddress;
- 
-@@ -899,17 +907,23 @@
- 
- 	axiSetupFwFlavor(pdev, prDriverData);
- 
--	if (!axiCsrIoremap(pdev))
-+	if (!axiCsrIoremap(pdev)) {
-+		pr_info("[WLAN-FIX] probe bail: axiCsrIoremap\n");
- 		goto exit;
-+	}
- 
- 	ret = axiDmaSetup(pdev, prDriverData);
--	if (ret)
-+	if (ret) {
-+		pr_info("[WLAN-FIX] probe bail: axiDmaSetup(%d)\n", ret);
- 		goto exit;
-+	}
- 
- #if AXI_CFG_PREALLOC_MEMORY_BUFFER
- 	ret = axiAllocHifMem(pdev, prDriverData);
--	if (ret)
-+	if (ret) {
-+		pr_info("[WLAN-FIX] probe bail: axiAllocHifMem(%d)\n", ret);
- 		goto exit;
-+	}
- #endif
- 
- #if CFG_MTK_ANDROID_WMT
-@@ -924,6 +938,8 @@
- 
- exit:
- 	DBGLOG(INIT, INFO, "mtk_axi_probe() done, ret: %d\n", ret);
-+	pr_info("[WLAN-FIX] probe done ret=%d CSRBaseAddress=%d\n",
-+		ret, CSRBaseAddress ? 1 : 0);
- 	return ret;
- }
- 
+ 		DBGLOG(INIT, ERROR, "of_reserved_mem_device_init failed(%d).\n",
+ 				ret);
