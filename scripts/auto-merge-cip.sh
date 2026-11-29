@@ -188,6 +188,17 @@ else
   say "Merge bersih (tanpa konflik)."
 fi
 
+# Fixup konsistensi antar-file yang tidak tertangani resolver per-blok.
+# Semua baris diambil dari kernel referensi lineage-24.0.
+if REFERENCE_REF="$REFERENCE_REF" \
+     python3 "$SCRIPT_DIR/post-merge-fixups.py" "$REPORT_DIR" \
+     > "$REPORT_DIR/post-fixups.txt" 2>&1; then
+  cat "$REPORT_DIR/post-fixups.txt" | tee -a "$LOG_DIR/merge-summary.txt"
+else
+  say "GAGAL: post-merge fixups. Lihat diagnosis/post-fixups.txt."
+  exit 1
+fi
+
 # Kalau ST belum masuk ke CIP, merge juga tag ST secara eksplisit.
 if [ "$ST_IS_ANCESTOR" -eq 0 ]; then
   say "Merge tambahan: $ST_REF"
