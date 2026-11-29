@@ -393,6 +393,47 @@ def fix_f2fs_msg(report_dir):
     return "f2fs: f2fs_msg -> f2fs_err sesuai " + ", ".join(changed) + " (lineage-24.0)"
 
 
+def fix_sched_post_fork(report_dir):
+    """Resolver referensi membuang sched_post_fork() dari kernel/sched/core.c.
+
+    File kernel/fork.c tidak mengalami konflik, jadi panggilan vendor
+    `sched_post_fork(p);` tetap ada dan linker menghasilkan:
+
+        ld.lld: error: undefined symbol: sched_post_fork
+
+    lineage-24.0 tidak memiliki hook ini (tidak ada definisi dan tidak ada
+    panggilan). Hapus panggilan di fork.c hanya bila definisinya memang sudah
+    tidak ada di core.c, supaya tree yang masih punya definisi tidak berubah.
+    """
+    fork = pathlib.Path("kernel/fork.c")
+    core = pathlib.Path("kernel/sched/core.c")
+    if not fork.exists() or not core.exists():
+        return None
+
+    core_text = core.read_text(encoding="utf-8", errors="surrogateescape")
+    if re.search(r"\bvoid\s+sched_post_fork\s*\(", core_text):
+        return None
+
+    lines = read_lines(fork)
+    hits = [
+        i
+        for i, line in enumerate(lines)
+        if re.search(r"\bsched_post_fork\s*\(", line)
+    ]
+    if not hits:
+        return None
+
+    ref = ref_lines_for(report_dir, "kernel/fork.c")
+    if ref and any(re.search(r"\bsched_post_fork\s*\(", line) for line in ref):
+        # Referensi masih memakai hook ini: jangan menebak, biarkan dicatat manual.
+        return None
+
+    for i in reversed(hits):
+        del lines[i]
+    write_lines(fork, lines)
+    return "sched: hapus panggilan sched_post_fork di fork.c (lineage-24.0)"
+
+
 def fix_clang_undef(report_dir):
     """Pastikan tidak ada definisi ulang __no_sanitize_address."""
     header = pathlib.Path("include/linux/compiler-clang.h")
@@ -440,6 +481,7 @@ def main() -> int:
         fix_kvm_mmap_unlock(report_dir),
         fix_usb_gadget_state(report_dir),
         fix_f2fs_msg(report_dir),
+        fix_sched_post_fork(report_dir),
         fix_clang_undef(report_dir),
     ]
     applied = [fix for fix in fixes if fix]
