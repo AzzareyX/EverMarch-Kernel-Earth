@@ -143,6 +143,21 @@ jobs:
             fi
           fi
 
+          # Keep the gen4m WiFi platform driver from silently bailing out in
+          # axiCsrIoremap() after the CIP merge: reuse an existing mapping,
+          # fall back to ioremap(), and move of_node_put() after of_iomap().
+          if ! git apply --whitespace=nowarn ../patches/fix-wlan-probe.patch \
+              2>&1 | tee ../logs/04b-patch-wlan-probe.txt; then
+            echo "auto-fix: git apply biasa gagal, mencoba --3way" \
+              | tee -a ../logs/04b-patch-wlan-probe.txt
+            if ! git apply --3way --whitespace=nowarn ../patches/fix-wlan-probe.patch \
+                2>&1 | tee -a ../logs/04b-patch-wlan-probe.txt; then
+              echo "PERLU FIX MANUAL: patch fix-wlan-probe tidak bisa diterapkan setelah merge CIP." \
+                | tee -a ../diagnosis/perlu-fix-manual.log
+              exit 1
+            fi
+          fi
+
           UNMERGED="$(git diff --name-only --diff-filter=U || true)"
           if [ -n "$UNMERGED" ]; then
             {
