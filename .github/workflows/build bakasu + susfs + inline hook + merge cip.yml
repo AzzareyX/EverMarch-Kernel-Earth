@@ -143,9 +143,10 @@ jobs:
             fi
           fi
 
-          # Keep the gen4m WiFi platform driver from silently bailing out in
-          # axiCsrIoremap() after the CIP merge: reuse an existing mapping,
-          # fall back to ioremap(), and move of_node_put() after of_iomap().
+          # Reference fix from lineage-24.0 (Redmi 12c / earth): tolerate
+          # -EBUSY from of_reserved_mem_device_init() in axiDmaSetup(). The
+          # platform core already assigned memory-region 0, so a second init
+          # is expected to report -EBUSY after the CIP coherent-memory fix.
           if ! git apply --whitespace=nowarn ../patches/fix-wlan-probe.patch \
               2>&1 | tee ../logs/04b-patch-wlan-probe.txt; then
             echo "auto-fix: git apply biasa gagal, mencoba --3way" \
