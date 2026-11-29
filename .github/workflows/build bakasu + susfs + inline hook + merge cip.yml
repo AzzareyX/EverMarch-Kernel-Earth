@@ -1,4 +1,4 @@
-name: Build BakaSU + SUSFS Kernel (earth)
+name: Build EverMarch Kernel v1 (earth)
 
 on:
   workflow_dispatch:
@@ -26,7 +26,7 @@ jobs:
     env:
       ARCH: arm64
       SUBARCH: arm64
-      KBUILD_BUILD_USER: bakasu
+      KBUILD_BUILD_USER: AzzareyX x OpenCode AI
       KBUILD_BUILD_HOST: github-actions
       MAKE_ARGS: "O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump READELF=llvm-readelf STRIP=llvm-strip CROSS_COMPILE=aarch64-linux-gnu-"
       KERNEL_REF: ${{ github.event.inputs.kernel_ref || 'lineage-23.2' }}
@@ -212,6 +212,11 @@ jobs:
             -e KALLSYMS \
             -e KALLSYMS_ALL
 
+          # Branding kernel: muncul sebagai "EverMarch Kernel v1" di uname -r.
+          # Tidak menyentuh patch/root config BakaSU/SUSFS, daftar grep
+          # validasi, atau target Image.gz-dtb.
+          ./scripts/config --file out/.config --set-str LOCALVERSION "-EverMarch-v1"
+
           make $MAKE_ARGS olddefconfig
 
           # Fail early if the BakaSU/SUSFS Kconfig settings were not picked up.
@@ -274,15 +279,23 @@ jobs:
           cp kernel/out/arch/arm64/boot/Image.gz-dtb AnyKernel3/
           cp anykernel/anykernel.sh AnyKernel3/anykernel.sh
 
+          # Branding AnyKernel tanpa mengubah file anykernel.sh di repo.
+          sed -i -E 's/^kernel\.string=.*/kernel.string=EverMarch Kernel v1 by AzzareyX x OpenCode AI/' \
+            AnyKernel3/anykernel.sh
+          sed -i -E 's/^author=.*/author=AzzareyX x OpenCode AI/' \
+            AnyKernel3/anykernel.sh
+          sed -i 's/BakaSU-SUSFS-Earth/EverMarch Kernel v1/g' \
+            AnyKernel3/anykernel.sh
+
           cd AnyKernel3
-          zip -r9 "../BakaSU-SUSFS-Earth-${GITHUB_RUN_NUMBER}.zip" . \
+          zip -r9 "../EverMarch-Kernel-v1-${GITHUB_RUN_NUMBER}.zip" . \
             -x '*.git*' 'README.md'
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: BakaSU-SUSFS-Earth-${{ github.run_number }}
-          path: BakaSU-SUSFS-Earth-${{ github.run_number }}.zip
+          name: EverMarch-Kernel-v1-${{ github.run_number }}
+          path: EverMarch-Kernel-v1-${{ github.run_number }}.zip
           if-no-files-found: error
 
       - name: Publish release
@@ -290,6 +303,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
-          name: BakaSU + SUSFS Earth ${{ github.ref_name }}
-          files: BakaSU-SUSFS-Earth-${{ github.run_number }}.zip
+          name: EverMarch Kernel v1 ${{ github.ref_name }}
+          files: EverMarch-Kernel-v1-${{ github.run_number }}.zip
           generate_release_notes: true
