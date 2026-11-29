@@ -2,10 +2,10 @@
 """Fixup konsistensi ringan setelah merge, berdasarkan lineage-24.0.
 
 Resolver berbasis blok konflik hanya menyalin baris di dalam blok konflik.
-Ada kalanya kode yang di-auto-merge memakai field/struktur yang penambahannya
-ada di luar blok konflik, sehingga header tidak mengikutinya. Script ini
-menambahkan/mengganti hanya baris yang memang ada di kernel referensi
-(lineage-24.0 / cip136 st20).
+Ada kalanya kode yang di-auto-merge memakai field/struktur/fungsi yang
+penambahannya ada di luar blok konflik, sehingga header tidak mengikutinya.
+Script ini menambahkan/mengganti hanya baris yang memang ada di kernel
+referensi (lineage-24.0 / cip136 st20).
 
 Tidak ada patch/root config yang diubah.
 
@@ -58,6 +58,27 @@ def find_line(lines, needle, start=0):
         ),
         None,
     )
+
+
+def call_end(lines, start):
+    """Baris terakhir dari pemanggilan fungsi yang diawali di `start`."""
+    depth = 0
+    opened = False
+    for i in range(start, len(lines)):
+        for ch in lines[i]:
+            if ch == "(":
+                depth += 1
+                opened = True
+            elif ch == ")" and opened:
+                depth -= 1
+                if depth == 0:
+                    return i
+    return None
+
+
+def first_string(text):
+    found = re.search(r'"((?:\\.|[^"\\])*)"', text)
+    return found.group(1) if found else None
 
 
 def fix_bpf_owner(report_dir):
@@ -178,23 +199,115 @@ def fix_usb_gadget_state(report_dir):
     return "usb-gadget: tambah " + " + ".join(missing) + " (lineage-24.0)"
 
 
+def fix_f2fs_msg(report_dir):
+    """CIP memanggil f2fs_msg(); earth/lineage-24.0 memakai f2fs_err().
+
+    auto-merge menyisakan satu pemanggilan f2fs_msg() di checkpoint.c.
+    Macro itu tidak lagi ada di f2fs.h, sehingga -Werror menghentikan build.
+    Ambil servis pemanggilan f2fs_err() yang setara dari lineage-24.0.
+    """
+    header = pathlib.Path("fs/f2fs/f2fs.h")
+    if not header.exists():
+        return None
+    if "f2fs_err" not in header.read_text(encoding="utf-8", errors="surrogateescape"):
+        return None
+
+    changed = []
+    root = pathlib.Path("fs/f2fs")
+    if not root.exists():
+        return None
+
+    for path in sorted(root.rglob("*")):
+        if path.suffix not in (".c", ".h"):
+            continue
+        lines = read_lines(path)
+        hits = [i for i, line in enumerate(lines) if "f2fs_msg(" in line]
+        if not hits:
+            continue
+        ref = ref_lines_for(report_dir, str(path))
+        if not ref:
+            continue
+
+        touched = False
+        for start in reversed(hits):
+            end = call_end(lines, start)
+            if end is None:
+                continue
+            message = first_string("".join(lines[start : end + 1]))
+            if message is None:
+                continue
+
+            rstart = next(
+                (
+                    i
+                    for i, line in enumerate(ref)
+                    if "f2fs_err(" in line and message in line
+                ),
+                None,
+            )
+            if rstart is None:
+                msg_line = next((i for i, line in enumerate(ref) if message in line), None)
+                if msg_line is not None:
+                    rstart = next(
+                        (
+                            i
+                            for i in range(msg_line, -1, -1)
+                            if "f2fs_err(" in ref[i]
+                        ),
+                        None,
+                    )
+            if rstart is None:
+                continue
+            rend = call_end(ref, rstart)
+            if rend is None:
+                continue
+
+            lines[start : end + 1] = ref[rstart : rend + 1]
+            touched = True
+
+        if touched:
+            write_lines(path, lines)
+            changed.append(str(path))
+
+    if not changed:
+        return None
+    return "f2fs: f2fs_msg -> f2fs_err sesuai " + ", ".join(changed) + " (lineage-24.0)"
+
+
 def fix_clang_undef(report_dir):
+    """Pastikan tidak ada definisi ulang __no_sanitize_address."""
     header = pathlib.Path("include/linux/compiler-clang.h")
     if not header.exists():
         return None
     lines = read_lines(header)
-    if any("#undef __no_sanitize_address" in line for line in lines):
-        return None
-    define_at = find_line(lines, "#define __no_sanitize_address")
-    if define_at is None:
+    defines = [
+        i
+        for i, line in enumerate(lines)
+        if "#define" in line and "__no_sanitize_address" in line
+    ]
+    if not defines:
         return None
 
     ref = ref_lines_for(report_dir, "include/linux/compiler-clang.h")
-    line = next(
+    undef_line = next(
         (line for line in ref if "#undef __no_sanitize_address" in line),
         "#undef __no_sanitize_address\n",
     )
-    lines.insert(define_at, line if line.endswith("\n") else line + "\n")
+    if not undef_line.endswith("\n"):
+        undef_line += "\n"
+
+    insertions = []
+    for idx in defines:
+        prev = idx - 1
+        while prev >= 0 and not lines[prev].strip():
+            prev -= 1
+        if prev < 0 or "#undef __no_sanitize_address" not in lines[prev]:
+            insertions.append(idx)
+    if not insertions:
+        return None
+
+    for idx in reversed(insertions):
+        lines.insert(idx, undef_line)
     write_lines(header, lines)
     return "compiler-clang: pulihkan '#undef __no_sanitize_address' (lineage-24.0)"
 
@@ -205,6 +318,7 @@ def main() -> int:
         fix_bpf_owner(report_dir),
         fix_cpufreq_rate_limit(report_dir),
         fix_usb_gadget_state(report_dir),
+        fix_f2fs_msg(report_dir),
         fix_clang_undef(report_dir),
     ]
     applied = [fix for fix in fixes if fix]
