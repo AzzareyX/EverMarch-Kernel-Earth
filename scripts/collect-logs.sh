@@ -62,6 +62,10 @@ set -uo pipefail
   cat diagnosis/reference-resolved.txt 2>/dev/null || echo "(tidak ada resolusi dari referensi)"
 
   echo
+  echo "=== diagnosis/post-fixups.txt ==="
+  cat diagnosis/post-fixups.txt 2>/dev/null || echo "(tidak ada fixup)"
+
+  echo
   echo "=== perlu fix manual ==="
   if [ -s diagnosis/perlu-fix-manual.log ]; then
     cat diagnosis/perlu-fix-manual.log
