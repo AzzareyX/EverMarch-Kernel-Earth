@@ -76,6 +76,49 @@ def call_end(lines, start):
     return None
 
 
+def function_span(lines, signature):
+    """Rentang baris fungsi dengan tanda tangan `signature` (sampai '}' kolom 0)."""
+    start = find_line(lines, signature)
+    if start is None:
+        return None
+    end = next(
+        (i for i in range(start + 1, len(lines)) if lines[i].rstrip() == "}"),
+        None,
+    )
+    if end is None:
+        return None
+    return start, end
+
+
+def replace_function_from_reference(
+    report_dir, path, signature, current_marker, ref_marker, description
+):
+    """Ganti satu fungsi dengan versi lineage-24.0 bila terdeteksi API lama."""
+    target = pathlib.Path(path)
+    if not target.exists():
+        return None
+    lines = read_lines(target)
+    span = function_span(lines, signature)
+    if span is None:
+        return None
+    start, end = span
+    if current_marker not in "".join(lines[start : end + 1]):
+        return None
+
+    ref = ref_lines_for(report_dir, path)
+    rspan = function_span(ref, signature)
+    if rspan is None:
+        return None
+    rstart, rend = rspan
+    replacement = ref[rstart : rend + 1]
+    if ref_marker not in "".join(replacement):
+        return None
+
+    lines[start : end + 1] = replacement
+    write_lines(target, lines)
+    return description
+
+
 def first_string(text):
     found = re.search(r'"((?:\\.|[^"\\])*)"', text)
     return found.group(1) if found else None
@@ -150,6 +193,82 @@ def fix_cpufreq_rate_limit(report_dir):
     lines[start : end + 1] = replacement
     write_lines(path, lines)
     return "cpufreq: sugov_update_rate_limit_us mengikuti up/down rate (lineage-24.0)"
+
+
+def fix_evdev_clock(report_dir):
+    """CIP memakai EV_CLK_REAL/time; earth+lineage-24.0 memakai input_get_timestamp().
+
+    Konflik di __evdev_queue_syn_dropped() diselesaikan aturan
+    'take-theirs:empty-ours', sehingga blok CIP disisipkan ke kode yang sudah
+    memakai API input clock baru. Akibatnya `time` dan `EV_CLK_REAL` tidak
+    didefinisikan (-Werror). Ambil seluruh fungsi dari lineage-24.0.
+    """
+    return replace_function_from_reference(
+        report_dir,
+        "drivers/input/evdev.c",
+        "static void __evdev_queue_syn_dropped(",
+        "EV_CLK_REAL",
+        "input_get_timestamp",
+        "evdev: __evdev_queue_syn_dropped pakai input_get_timestamp (lineage-24.0)",
+    )
+
+
+def fix_kvm_mmap_unlock(report_dir):
+    """Hybrid ours/theirs menyisakan unlock ganda di user_mem_abort().
+
+    `ours` menambah blok mmu_topup_memory_cache() dan membuka lock lebih awal;
+    `theirs` mengganti unlock di bawah mmu_seq dengan up_read(). Referensi
+    lineage-24.0 memakai mmap_read_unlock() di bawah mmu_seq. Kita mempertahankan
+    blok top-up dari ST21 dan hanya memindahkan/mengganti baris unlock-nya.
+    """
+    path = pathlib.Path("virt/kvm/arm/mmu.c")
+    if not path.exists():
+        return None
+    lines = read_lines(path)
+    span = function_span(lines, "static int user_mem_abort(")
+    if span is None:
+        return None
+    start, end = span
+    body = lines[start : end + 1]
+    if "up_read(&current->mm->mmap_sem)" not in "".join(body):
+        return None
+
+    seq = find_line(body, "mmu_seq = vcpu->kvm->mmu_notifier_seq;")
+    topups = [
+        i
+        for i, line in enumerate(body)
+        if "mmu_topup_memory_cache(" in line and (seq is None or i < seq)
+    ]
+    topup = max(topups) if topups else None
+    if topup is None or seq is None:
+        return None
+    early = next(
+        (
+            i
+            for i in range(topup - 1, -1, -1)
+            if "mmap_read_unlock(current->mm);" in body[i]
+        ),
+        None,
+    )
+    if early is None:
+        return None
+
+    ref = ref_lines_for(report_dir, "virt/kvm/arm/mmu.c")
+    unlock_line = next(
+        (line for line in ref if "mmap_read_unlock(current->mm);" in line),
+        "\tmmap_read_unlock(current->mm);\n",
+    )
+    if not unlock_line.endswith("\n"):
+        unlock_line += "\n"
+
+    for i, line in enumerate(body):
+        if "up_read(&current->mm->mmap_sem)" in line:
+            body[i] = unlock_line
+    del body[early]
+
+    lines[start : end + 1] = body
+    write_lines(path, lines)
+    return "kvm: user_mem_abort pindahkan mmap_read_unlock di bawah mmu_seq (lineage-24.0)"
 
 
 def fix_usb_gadget_state(report_dir):
@@ -317,6 +436,8 @@ def main() -> int:
     fixes = [
         fix_bpf_owner(report_dir),
         fix_cpufreq_rate_limit(report_dir),
+        fix_evdev_clock(report_dir),
+        fix_kvm_mmap_unlock(report_dir),
         fix_usb_gadget_state(report_dir),
         fix_f2fs_msg(report_dir),
         fix_clang_undef(report_dir),
