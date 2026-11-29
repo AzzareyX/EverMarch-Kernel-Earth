@@ -1,0 +1,257 @@
+name: Diagnose - Merge CIP 4.19 (cip137/st21) + BakaSU/SUSFS (earth)
+
+# Workflow DIAGNOSTIK. Tidak mengubah build-bakasu.yml dan tidak mengubah
+# satu pun baris konfigurasi BakaSU + SUSFS + inline hook.
+# Jika merge/patch/build gagal -> log.txt di-upload sebagai artifact.
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_ref:
+        description: "LineageOS kernel branch/tag"
+        required: true
+        default: "lineage-23.2"
+      cip_tag:
+        description: "Tag CIP 4.19 terbaru"
+        required: true
+        default: "v4.19.325-cip137"
+      st_tag:
+        description: "Tag CIP ST 4.19 terbaru"
+        required: true
+        default: "v4.19-st21"
+      bakasu_ref:
+        description: "BakaSU commit (pinned untuk patch set ini)"
+        required: true
+        default: "99ff0a27ca5477180da6d70e7387b91b0a9aa5b7"
+      force_take_theirs:
+        description: "Diagnostic: paksa lanjut build dengan sisi CIP untuk konflik manual"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+
+    env:
+      ARCH: arm64
+      SUBARCH: arm64
+      KBUILD_BUILD_USER: bakasu
+      KBUILD_BUILD_HOST: github-actions
+      MAKE_ARGS: "O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump READELF=llvm-readelf STRIP=llvm-strip CROSS_COMPILE=aarch64-linux-gnu-"
+      KERNEL_REF: ${{ inputs.kernel_ref }}
+      CIP_TAG: ${{ inputs.cip_tag }}
+      ST_TAG: ${{ inputs.st_tag }}
+      BAKASU_REF: ${{ inputs.bakasu_ref }}
+      FORCE_TAKE_THEIRS: ${{ inputs.force_take_theirs && '1' || '0' }}
+
+    steps:
+      - name: Checkout build repo (patch + script diagnosa)
+        uses: actions/checkout@v4
+
+      - name: Siapkan direktori log
+        run: mkdir -p logs diagnosis
+
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          repository: LineageOS/android_kernel_xiaomi_earth
+          ref: ${{ inputs.kernel_ref }}
+          path: kernel
+          fetch-depth: 0
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang-17 lld-17 llvm-17 gcc-aarch64-linux-gnu \
+            bc flex bison make libssl-dev libelf-dev libyaml-dev \
+            device-tree-compiler zip unzip python3 git curl cpio
+
+      - name: Rekam checksum patch (root implementation tidak diubah)
+        run: sha256sum patches/*.patch | tee diagnosis/patch-sha256.txt
+
+      - name: Fetch tag CIP + ST
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          git config user.email "diagnose@github-actions"
+          git config user.name "GitHub Actions Diagnose"
+
+          git remote add cip https://gitlab.com/cip-project/cip-kernel/linux-cip.git
+          git fetch --no-tags cip \
+            "refs/tags/${CIP_TAG}:refs/tags/cip-target" \
+            "refs/tags/${ST_TAG}:refs/tags/st-target"
+
+          {
+            echo "Sebelum merge:"
+            echo -n "localversion-cip = "; cat localversion-cip 2>/dev/null || true
+            echo -n "localversion-st  = "; cat localversion-st 2>/dev/null || true
+            echo "CIP target = $(git rev-parse 'cip-target^{}')"
+            echo "ST target  = $(git rev-parse 'st-target^{}')"
+          } | tee ../logs/00-env.txt
+
+      - name: Auto-merge CIP (auto-fix, sisanya -> perlu fix manual)
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          bash ../scripts/auto-merge-cip.sh \
+            'cip-target^{}' 'st-target^{}' ../diagnosis ../logs 2>&1 \
+            | tee ../logs/01-merge.txt
+
+      - name: Integrasi BakaSU + SUSFS (patch asli, tanpa perubahan)
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+
+          # Sama seperti build-bakasu.yml: setup script BakaSU dijalankan
+          # dari commit yang di-pin.
+          curl -fLSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/${BAKASU_REF}/kernel/setup.sh" \
+            | bash -s "$BAKASU_REF" 2>&1 \
+            | tee ../logs/02-bakasu-setup.txt
+
+          # Patch tidak diubah. Urutan apply: langsung, lalu --3way bila
+          # konteks bergeser karena merge CIP.
+          if ! git apply --whitespace=nowarn ../patches/bakasu-susfs-earth-4.19.patch \
+              2>&1 | tee ../logs/03-patch-bakasu.txt; then
+            echo "auto-fix: git apply biasa gagal, mencoba --3way" \
+              | tee -a ../logs/03-patch-bakasu.txt
+            if ! git apply --3way --whitespace=nowarn ../patches/bakasu-susfs-earth-4.19.patch \
+                2>&1 | tee -a ../logs/03-patch-bakasu.txt; then
+              echo "PERLU FIX MANUAL: patch BakaSU/SUSFS tidak bisa diterapkan setelah merge CIP." \
+                | tee -a ../diagnosis/perlu-fix-manual.log
+              exit 1
+            fi
+          fi
+
+          if ! git apply --whitespace=nowarn ../patches/fix-build-warnings.patch \
+              2>&1 | tee ../logs/04-patch-warnings.txt; then
+            echo "auto-fix: git apply biasa gagal, mencoba --3way" \
+              | tee -a ../logs/04-patch-warnings.txt
+            if ! git apply --3way --whitespace=nowarn ../patches/fix-build-warnings.patch \
+                2>&1 | tee -a ../logs/04-patch-warnings.txt; then
+              echo "PERLU FIX MANUAL: patch fix-build-warnings tidak bisa diterapkan setelah merge CIP." \
+                | tee -a ../diagnosis/perlu-fix-manual.log
+              exit 1
+            fi
+          fi
+
+          UNMERGED="$(git diff --name-only --diff-filter=U || true)"
+          if [ -n "$UNMERGED" ]; then
+            {
+              echo "PERLU FIX MANUAL: konflik saat apply patch BakaSU/SUSFS:"
+              printf '%s\n' "$UNMERGED" | sed 's/^/  - /'
+            } | tee -a ../diagnosis/perlu-fix-manual.log
+            exit 1
+          fi
+
+          REJ="$(find . -name '*.rej' -not -path './out/*' -print | head -20 || true)"
+          if [ -n "$REJ" ]; then
+            {
+              echo "PERLU FIX MANUAL: file .rej_after patch:"
+              printf '%s\n' "$REJ" | sed 's/^/  - /'
+            } | tee -a ../diagnosis/perlu-fix-manual.log
+            exit 1
+          fi
+
+      - name: Configure kernel (konfigurasi root tidak diubah)
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          export PATH="/usr/lib/llvm-17/bin:$PATH"
+
+          {
+          make $MAKE_ARGS earth_defconfig
+
+          # Sama persis dengan build-bakasu.yml.
+          ./scripts/config --file out/.config \
+            -d KSU_TRACEPOINT_HOOK \
+            -d KSU_MANUAL_HOOK \
+            -e KSU \
+            -e KSU_SUSFS \
+            -e KSU_SUSFS_SUS_PATH \
+            -e KSU_SUSFS_SUS_MOUNT \
+            -e KSU_SUSFS_SUS_KSTAT \
+            -e KSU_SUSFS_SPOOF_UNAME \
+            -e KSU_SUSFS_ENABLE_LOG \
+            -e KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
+            -e KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
+            -e KSU_SUSFS_OPEN_REDIRECT \
+            -e KSU_SUSFS_SUS_MAP \
+            -e KSU_SUSFS_PRIORITY_UID_FILTER \
+            -e KALLSYMS \
+            -e KALLSYMS_ALL
+
+          make $MAKE_ARGS olddefconfig
+
+          grep -q '^CONFIG_KSU=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS_SUS_PATH=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS_SUS_MOUNT=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS_SUS_KSTAT=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS_SPOOF_UNAME=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS_ENABLE_LOG=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS_OPEN_REDIRECT=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS_SUS_MAP=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y$' out/.config
+          grep -q '^CONFIG_KALLSYMS_ALL=y$' out/.config
+
+          echo "BakaSU + SUSFS configuration:"
+          grep -E '^(CONFIG_KSU|CONFIG_KSU_SUSFS|CONFIG_KALLSYMS_ALL|CONFIG_THREAD_INFO_IN_TASK)' out/.config | sort
+          } 2>&1 | tee ../logs/05-config.txt
+
+      - name: Build kernel
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          export PATH="/usr/lib/llvm-17/bin:$PATH"
+
+          if [ -e tools/build/cpio ]; then
+            cp /usr/bin/cpio tools/build/cpio
+            chmod +x tools/build/cpio
+          fi
+
+          make -j"$(nproc)" $MAKE_ARGS Image.gz-dtb 2>&1 \
+            | tee ../logs/06-build.txt
+
+      - name: Kumpulkan semua log menjadi log.txt
+        if: always()
+        run: bash scripts/collect-logs.sh
+
+      - name: Upload log.txt + log diagnosa (selalu)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: diagnosis-logs-${{ github.run_number }}
+          path: |
+            log.txt
+            logs/**
+            diagnosis/**
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Package AnyKernel3 zip
+        if: success()
+        run: |
+          set -euo pipefail
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
+          cp kernel/out/arch/arm64/boot/Image.gz-dtb AnyKernel3/
+          cp anykernel/anykernel.sh AnyKernel3/anykernel.sh
+
+          cd AnyKernel3
+          zip -r9 "../BakaSU-SUSFS-Earth-CIP137-${GITHUB_RUN_NUMBER}.zip" . \
+            -x '*.git*' 'README.md'
+
+      - name: Upload kernel zip
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: BakaSU-SUSFS-Earth-CIP137-${{ github.run_number }}
+          path: BakaSU-SUSFS-Earth-CIP137-${{ github.run_number }}.zip
+          if-no-files-found: error
