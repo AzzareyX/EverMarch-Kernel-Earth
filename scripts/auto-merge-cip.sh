@@ -2,10 +2,14 @@
 # Auto-merge CIP 4.19 ke tree earth + auto-fix konservatif.
 #
 # Pemakaian:
-#   bash scripts/auto-merge-cip.sh <cip_ref> <st_ref> [report_dir] [log_dir]
+#   bash scripts/auto-merge-cip.sh <cip_ref> <st_ref> [report_dir] [log_dir] [ref_ref]
 #
 # Contoh:
-#   bash ../scripts/auto-merge-cip.sh 'cip-target^{}' 'st-target^{}' ../diagnosis ../logs
+#   bash ../scripts/auto-merge-cip.sh 'cip-target^{}' 'st-target^{}' \
+#     ../diagnosis ../logs origin/lineage-24.0
+#
+# `ref_ref` adalah kernel referensi (lineage-24.0 / cip136 st20). Dipakai untuk
+# menyelesaikan konflik yang tidak tertangani aturan konservatif.
 #
 # Keluar 0  -> semua konflik berhasil di-auto-fix dan merge di-commit.
 # Keluar 1  -> ada konflik yang TIDAK bisa di-auto-fix. Detail ditulis ke
@@ -17,13 +21,16 @@ CIP_REF="${1:?usage: auto-merge-cip.sh CIP_REF ST_REF [REPORT_DIR] [LOG_DIR]}"
 ST_REF="${2:?usage: auto-merge-cip.sh CIP_REF ST_REF [REPORT_DIR] [LOG_DIR]}"
 REPORT_DIR="${3:-diagnosis}"
 LOG_DIR="${4:-logs}"
+REFERENCE_REF="${5:-${REFERENCE_REF:-origin/lineage-24.0}}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-mkdir -p "$REPORT_DIR/manual" "$LOG_DIR"
+mkdir -p "$REPORT_DIR/manual" "$REPORT_DIR/reference" "$LOG_DIR"
 : > "$REPORT_DIR/auto-fixed.txt"
+: > "$REPORT_DIR/reference-resolved.txt"
 : > "$REPORT_DIR/perlu-fix-manual.log"
 : > "$REPORT_DIR/merge-report.txt"
 : > "$LOG_DIR/merge-summary.txt"
+: > "$LOG_DIR/resolve-reference.err"
 
 say() {
   printf '%s\n' "$*" | tee -a "$LOG_DIR/merge-summary.txt"
@@ -32,6 +39,7 @@ say() {
 say "=== auto-merge CIP 4.19 (earth) ==="
 say "CIP ref : $CIP_REF ($(git rev-parse "$CIP_REF" 2>/dev/null || echo '?'))"
 say "ST ref  : $ST_REF ($(git rev-parse "$ST_REF" 2>/dev/null || echo '?'))"
+say "REF     : $REFERENCE_REF ($(git rev-parse "$REFERENCE_REF" 2>/dev/null || echo '?'))"
 say "HEAD    : $(git rev-parse HEAD)"
 
 {
@@ -50,6 +58,11 @@ else
   say "PERINGATAN: $ST_REF belum masuk ke $CIP_REF; ST akan di-merge setelah CIP."
 fi
 
+AUTO_FIXED=0
+REFERENCE_FIXED=0
+MANUAL=0
+FORCED=0
+
 say "Menjalankan: git merge --no-commit --no-ff -X patience $CIP_REF"
 git merge --no-commit --no-ff -X patience "$CIP_REF" \
   > "$LOG_DIR/merge-git.txt" 2>&1
@@ -67,19 +80,47 @@ if [ "$MERGE_RC" -ne 0 ]; then
   printf '%s\n' "$MAPFILE_CONFLICTS" > "$REPORT_DIR/unmerged.txt"
 
   AUTO_FIXED=0
+  REFERENCE_FIXED=0
   MANUAL=0
   FORCED=0
 
   while IFS= read -r path; do
     [ -z "$path" ] && continue
+    RESOLVED=0
 
-    # Resolver hanya menyentuh blok konflik; bagian lain file tidak diubah.
+    # Tahap 1: resolver konservatif (hanya blok yang jelas aman).
     if RULE="$(python3 "$SCRIPT_DIR/resolve-conflict.py" "$path" 2>"$LOG_DIR/resolve.err")"; then
       git add -- "$path"
       AUTO_FIXED=$((AUTO_FIXED + 1))
+      RESOLVED=1
       printf '%s :: %s\n' "$path" "$RULE" >> "$REPORT_DIR/auto-fixed.txt"
       say "AUTO-FIX  : $path  [$RULE]"
-    else
+    fi
+
+    # Tahap 2: konflik logika diselesaikan memakai kernel referensi
+    # lineage-24.0 (cip136/st20). Hanya baris di antara anchor konflik yang
+    # diambil; bagian lain file tidak disentuh.
+    if [ "$RESOLVED" -eq 0 ]; then
+      REF_FILE="$REPORT_DIR/reference/$path"
+      mkdir -p "$(dirname "$REF_FILE")"
+      if git show "${REFERENCE_REF}:${path}" > "$REF_FILE" 2>>"$LOG_DIR/resolve-reference.err"; then
+        if RULE="$(python3 "$SCRIPT_DIR/resolve-with-reference.py" \
+             "$path" "$REF_FILE" 2>>"$LOG_DIR/resolve-reference.err")"; then
+          git add -- "$path"
+          REFERENCE_FIXED=$((REFERENCE_FIXED + 1))
+          RESOLVED=1
+          printf '%s :: %s\n' "$path" "$RULE" >> "$REPORT_DIR/auto-fixed.txt"
+          printf '%s :: %s\n' "$path" "$RULE" >> "$REPORT_DIR/reference-resolved.txt"
+          say "AUTO-FIX (ref ${REFERENCE_REF}): $path  [$RULE]"
+        else
+          say "Resolver referensi gagal untuk $path; tetap perlu fix manual."
+        fi
+      else
+        say "Tidak ada file ${REFERENCE_REF}:${path}; tetap perlu fix manual."
+      fi
+    fi
+
+    if [ "$RESOLVED" -eq 0 ]; then
       MANUAL=$((MANUAL + 1))
       say "PERLU FIX MANUAL: $path"
 
@@ -89,8 +130,10 @@ if [ "$MERGE_RC" -ne 0 ]; then
       {
         echo "============================================================"
         echo "PERLU FIX MANUAL: $path"
-        echo "Alasan: tidak ada aturan auto-fix yang aman untuk blok konflik ini."
+        echo "Alasan: resolver konservatif DAN resolver referensi ($REFERENCE_REF)"
+        echo "tidak bisa menyelesaikan blok konflik ini dengan aman."
         echo "Salinan file dengan marker konflik: diagnosis/manual/$path"
+        echo "Salinan referensi: diagnosis/reference/$path"
         echo "--- blok konflik ---"
         awk '/^<<<<<<</,/^>>>>>>>/' "$path" || true
         echo "--- diff 3-way (git diff --cc) ---"
@@ -100,8 +143,9 @@ if [ "$MERGE_RC" -ne 0 ]; then
     fi
   done < "$REPORT_DIR/unmerged.txt"
 
-  say "Auto-fix berhasil: $AUTO_FIXED file."
-  say "Perlu fix manual : $MANUAL file."
+  say "Auto-fix konservatif: $AUTO_FIXED file."
+  say "Auto-fix referensi  : $REFERENCE_FIXED file."
+  say "Perlu fix manual    : $MANUAL file."
 
   REMAINING="$(git diff --name-only --diff-filter=U || true)"
 
@@ -167,7 +211,9 @@ git commit -m "merge: CIP 4.19 ($CIP_REF) + $ST_REF into earth" \
   echo "Merge commit: $(git rev-parse HEAD)"
   echo -n "localversion-cip = "; cat localversion-cip 2>/dev/null || echo '(tidak ada)'
   echo -n "localversion-st  = "; cat localversion-st 2>/dev/null || echo '(tidak ada)'
-  echo "Auto-fix: $AUTO_FIXED file; forced-take-theirs: $FORCED file; perlu fix manual: 0 file."
+  echo "Auto-fix konservatif: $AUTO_FIXED file."
+  echo "Auto-fix referensi ($REFERENCE_REF): $REFERENCE_FIXED file."
+  echo "forced-take-theirs: $FORCED file; perlu fix manual: 0 file."
 } >> "$REPORT_DIR/merge-report.txt"
 
 say "Merge selesai: $(git rev-parse --short HEAD)"
