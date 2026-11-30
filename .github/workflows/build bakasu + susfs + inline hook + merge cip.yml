@@ -185,9 +185,10 @@ jobs:
           # BakaSU's handle_updated_modules() calls read_dir() on
           # /data/adb/modules_update and silently skips staging when that
           # directory (or even its /data/adb parent) does not exist yet. Use
-          # mkdir -p so the parent is created too, without changing any mode:
-          # /data/adb and modules_update are intentionally 0700. This lets a
-          # freshly flashed device process staged modules on the first boot.
+          # mkdir -p so the parent is created too, without changing any mode.
+          # Also retry post-fs-data at boot_completed if staging is still
+          # non-empty, so modules installed before the reboot are finalised
+          # on that very boot instead of needing a second reboot.
           if ! git apply --whitespace=nowarn ../patches/fix-modules-update-dir.patch \
               2>&1 | tee ../logs/04c-patch-modules-update-dir.txt; then
             echo "auto-fix: git apply biasa gagal, mencoba --3way" \
