@@ -182,18 +182,26 @@ jobs:
         run: |
           set -euo pipefail
 
-          # BakaSU's handle_updated_modules() calls read_dir() on
-          # /data/adb/modules_update and silently skips staging when that
-          # directory (or even its /data/adb parent) does not exist yet. Use
-          # mkdir -p so the parent is created too, without changing any mode.
-          # init.rc only supports double quotes, so the shell script is passed
-          # with escaped double quotes, not single quotes. Keep mkdir and
-          # ksud post-fs-data in ONE exec so init cannot race them: a separate
-          # async exec may let ksud read modules_update before mkdir finishes.
+          # BakaSU stages new modules in /data/adb/modules_update and moves
+          # them into /data/adb/modules during post-fs-data. On a fresh flash
+          # neither directory may exist yet, so create them with init.rc's
+          # own mkdir builtin (it creates the parent first here, and applies
+          # the SELinux fscreate context).
+          #
+          # IMPORTANT: do NOT wrap ksud in `/system/bin/sh -c`. BakaSU's
+          # execve hook recognises init executing KSUD_PATH by exact path and
+          # calls escape_to_root_for_init() to switch init's child into the
+          # ksu domain. If init execs /system/bin/sh instead, the child is
+          # first marked "no su" by ksu_handle_execveat_init(); the later
+          # execve of /data/adb/ksud is then skipped by the SUSFS no-su gate,
+          # the domain switch never happens, and the whole ksud boot stage
+          # (module staging, scripts, WebUI/action metadata) silently dies.
+          # That is the "installed but inactive until running a su marker and
+          # rebooting" symptom. Keep the direct ksud exec untouched.
+          #
           # Do NOT retry the whole post-fs-data at boot_completed: it re-runs
           # metamodule mounts and SUSFS apply and can hide /data/adb.
-          # Same failure class as KernelSU-Next#1107 (init.rc injection not
-          # applied) and KernelSU#945 (initial setup skips staged modules).
+          # Reference: KernelSU#945 (initial setup skips staged modules).
           if ! git apply --whitespace=nowarn ../patches/fix-modules-update-dir.patch \
               2>&1 | tee ../logs/04c-patch-modules-update-dir.txt; then
             echo "auto-fix: git apply biasa gagal, mencoba --3way" \
@@ -205,6 +213,22 @@ jobs:
               exit 1
             fi
           fi
+
+          # Guard the two regressions this fix is about: a missing
+          # modules_update directory, and an init.rc exec that no longer
+          # points directly at ksud (which skips BakaSU's root escalation).
+          grep -Fq 'mkdir /data/adb/modules_update 0755 root root' \
+            KernelSU/kernel/runtime/ksud_integration.c
+          grep -Fq 'KSUD_PATH " post-fs-data' \
+            KernelSU/kernel/runtime/ksud_integration.c
+          if grep -Fq '/system/bin/sh -c' \
+               KernelSU/kernel/runtime/ksud_integration.c; then
+            echo "PERLU FIX MANUAL: init.rc injects a shell wrapper around ksud." \
+              | tee -a ../diagnosis/perlu-fix-manual.log
+            exit 1
+          fi
+          # The nnp/nosuid exemption must match BakaSU's real root domain.
+          grep -Fq '"u:r:ksu:s0"' security/selinux/hooks.c
 
       - name: Configure kernel
         working-directory: kernel
