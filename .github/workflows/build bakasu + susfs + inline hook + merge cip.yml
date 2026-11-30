@@ -188,7 +188,8 @@ jobs:
           # mkdir -p so the parent is created too, without changing any mode.
           # Also retry post-fs-data at boot_completed if staging is still
           # non-empty, so modules installed before the reboot are finalised
-          # on that very boot instead of needing a second reboot.
+          # on that very boot. init.rc only supports double quotes, so the
+          # shell scripts are passed with escaped double quotes, not single.
           if ! git apply --whitespace=nowarn ../patches/fix-modules-update-dir.patch \
               2>&1 | tee ../logs/04c-patch-modules-update-dir.txt; then
             echo "auto-fix: git apply biasa gagal, mencoba --3way" \
