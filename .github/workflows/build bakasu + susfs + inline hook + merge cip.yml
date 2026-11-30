@@ -186,10 +186,14 @@ jobs:
           # /data/adb/modules_update and silently skips staging when that
           # directory (or even its /data/adb parent) does not exist yet. Use
           # mkdir -p so the parent is created too, without changing any mode.
-          # Also retry post-fs-data at boot_completed if staging is still
-          # non-empty, so modules installed before the reboot are finalised
-          # on that very boot. init.rc only supports double quotes, so the
-          # shell scripts are passed with escaped double quotes, not single.
+          # init.rc only supports double quotes, so the shell script is passed
+          # with escaped double quotes, not single quotes. Keep mkdir and
+          # ksud post-fs-data in ONE exec so init cannot race them: a separate
+          # async exec may let ksud read modules_update before mkdir finishes.
+          # Do NOT retry the whole post-fs-data at boot_completed: it re-runs
+          # metamodule mounts and SUSFS apply and can hide /data/adb.
+          # Same failure class as KernelSU-Next#1107 (init.rc injection not
+          # applied) and KernelSU#945 (initial setup skips staged modules).
           if ! git apply --whitespace=nowarn ../patches/fix-modules-update-dir.patch \
               2>&1 | tee ../logs/04c-patch-modules-update-dir.txt; then
             echo "auto-fix: git apply biasa gagal, mencoba --3way" \
