@@ -184,8 +184,9 @@ jobs:
 
           # BakaSU's handle_updated_modules() calls read_dir() on
           # /data/adb/modules_update and silently skips staging when that
-          # directory does not exist yet. Create it from the injected init.rc
-          # so a freshly flashed device processes staged modules on first boot.
+          # directory does not exist yet. Use init.rc's native mkdir (no shell
+          # or extra process) so a freshly flashed device processes staged
+          # modules on the first boot.
           if ! git apply --whitespace=nowarn ../patches/fix-modules-update-dir.patch \
               2>&1 | tee ../logs/04c-patch-modules-update-dir.txt; then
             echo "auto-fix: git apply biasa gagal, mencoba --3way" \
