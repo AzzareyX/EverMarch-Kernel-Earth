@@ -230,6 +230,32 @@ jobs:
           # The nnp/nosuid exemption must match BakaSU's real root domain.
           grep -Fq '"u:r:ksu:s0"' security/selinux/hooks.c
 
+      - name: Fall back to a populated modules.rc candidate
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+
+          # UAPIv6 userspace may write /metadata/watchdog/ksu/modules.rc when
+          # /metadata/vold is not a directory at install time. The kernel
+          # however tries /metadata/vold first; if that path exists but holds
+          # an empty/stale file, load_module_rc_once() stops there and module
+          # init.rc changes are only seen on the following boot. Skip empty
+          # candidates so the current copy is used on the first reboot.
+          if ! git apply --whitespace=nowarn ../patches/fix-module-rc-fallback.patch \
+              2>&1 | tee ../logs/04d-patch-module-rc-fallback.txt; then
+            echo "auto-fix: git apply biasa gagal, mencoba --3way" \
+              | tee -a ../logs/04d-patch-module-rc-fallback.txt
+            if ! git apply --3way --whitespace=nowarn ../patches/fix-module-rc-fallback.patch \
+                2>&1 | tee -a ../logs/04d-patch-module-rc-fallback.txt; then
+              echo "PERLU FIX MANUAL: patch fix-module-rc-fallback tidak bisa diterapkan." \
+                | tee -a ../diagnosis/perlu-fix-manual.log
+              exit 1
+            fi
+          fi
+
+          grep -Fq 'S_ISREG(file_inode(f)->i_mode) && i_size_read(file_inode(f)) > 0' \
+            KernelSU/kernel/runtime/ksud_integration.c
+
       - name: Configure kernel
         working-directory: kernel
         run: |
