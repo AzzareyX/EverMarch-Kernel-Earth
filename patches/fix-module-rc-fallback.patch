@@ -1,0 +1,52 @@
+diff --git a/KernelSU/kernel/runtime/ksud_integration.c b/KernelSU/kernel/runtime/ksud_integration.c
+index aaf79ea..8c0dc2d 100644
+--- a/KernelSU/kernel/runtime/ksud_integration.c
++++ b/KernelSU/kernel/runtime/ksud_integration.c
+@@ -355,23 +355,32 @@ static ssize_t module_rc_pos;
+ 
+ static struct file *open_module_rc(const char **chosen_path)
+ {
+-    struct file *f = filp_open(MODULE_RC_PATH_VOLD, O_RDONLY, 0);
+-    if (!IS_ERR(f)) {
+-        *chosen_path = MODULE_RC_PATH_VOLD;
+-        return f;
+-    }
+-    f = filp_open(MODULE_RC_PATH_WATCHDOG, O_RDONLY, 0);
+-    if (!IS_ERR(f)) {
+-        *chosen_path = MODULE_RC_PATH_WATCHDOG;
+-        return f;
+-    }
+-    f = filp_open(MODULE_RC_PATH_DEFAULT, O_RDONLY, 0);
+-    if (!IS_ERR(f)) {
+-        *chosen_path = MODULE_RC_PATH_DEFAULT;
+-        return f;
++    static const char *const paths[] = {
++        MODULE_RC_PATH_VOLD,
++        MODULE_RC_PATH_WATCHDOG,
++        MODULE_RC_PATH_DEFAULT,
++    };
++    struct file *f;
++    size_t i;
++
++    for (i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
++        f = filp_open(paths[i], O_RDONLY, 0);
++        if (IS_ERR(f))
++            continue;
++
++        /* An empty modules.rc is a stale placeholder: userspace may have
++         * written the current copy to another candidate path. Do not let the
++         * empty file block it, or module init.rc changes wait one extra boot.
++         */
++        if (S_ISREG(file_inode(f)->i_mode) && i_size_read(file_inode(f)) > 0) {
++            *chosen_path = paths[i];
++            return f;
++        }
++        filp_close(f, NULL);
+     }
++
+     *chosen_path = MODULE_RC_PATH_DEFAULT;
+-    return f;
++    return ERR_PTR(-ENOENT);
+ }
+ 
+ static void load_module_rc_once(void)
